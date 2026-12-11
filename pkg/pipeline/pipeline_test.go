@@ -1,10 +1,13 @@
 package pipeline_test
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dnoe/maplint/pkg/dict"
 	"github.com/dnoe/maplint/pkg/ir"
@@ -300,5 +303,140 @@ func TestStrictUnmappedKeyAndFixedWidthOverflow(t *testing.T) {
 	}
 	if !strings.Contains(string(res.Dispatches[0].Body), `"a":"INLINE_NEW","b":"C2"`) {
 		t.Fatalf("unexpected override body: %s", string(res.Dispatches[0].Body))
+	}
+}
+
+func TestDoSAndInjectionHardening(t *testing.T) {
+	// 1. replace(big, "", big) must reject BEFORE allocating 68 GiB, completing in milliseconds.
+	start := time.Now()
+	repProg, err := pipeline.Compile([]byte(`{
+		"outputs": [{
+			"format": "json",
+			"template": {"s": "${replace(pad_left('a', 4096, 'b'), '', pad_left('x', 4096, 'y'))}"}
+		}]
+	}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile replace: %v", err)
+	}
+	if _, err := repProg.Evaluate(pipeline.EvalInput{Payload: []byte(`{}`)}); err == nil {
+		t.Fatalf("expected replace explosion error")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("replace bomb took too long (%v)", elapsed)
+	}
+
+	// 2. Chained base64_enc exceeds MaxOutputStrLen before encoding multi-MiB string.
+	b64Expr := "concat(pad_left('a',4096,'a'),pad_left('a',4096,'a'),pad_left('a',4096,'a'),pad_left('a',4096,'a'),pad_left('a',4096,'a'),pad_left('a',4096,'a'),pad_left('a',4096,'a'),pad_left('a',4096,'a'),pad_left('a',4096,'a'),pad_left('a',4096,'a'))"
+	for range 8 {
+		b64Expr = "base64_enc(" + b64Expr + ")"
+	}
+	b64Prog, err := pipeline.Compile([]byte(`{"outputs":[{"format":"json","template":{"v":"${`+b64Expr+`}"}}]}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile base64 chain: %v", err)
+	}
+	if _, err := b64Prog.Evaluate(pipeline.EvalInput{Payload: []byte(`{}`)}); err == nil {
+		t.Fatalf("expected base64 chain size error")
+	}
+
+	// 3. 5x nested $map rejected at compile time (MaxMapNesting = 3).
+	nestedMap := `{"$map": "$.items[*]", "$template": {"nested": {"$map": "$.items[*]", "$template": {"n2": {"$map": "$.items[*]", "$template": {"n3": {"$map": "$.items[*]", "$template": {"id": 1}}}}}}}}`
+	if _, err := pipeline.Compile([]byte(`{"outputs":[{"format":"json","template":`+nestedMap+`}]}`), pipeline.DefaultLimits()); !errors.Is(err, render.ErrInvalidTemplate) {
+		t.Fatalf("expected ErrInvalidTemplate for >3 nested $map, got %v", err)
+	}
+
+	// 4. 3x nested $map over 50 items hits MaxEvalNodes budget quickly and respects context cancellation.
+	items := make([]int, 50)
+	itemsJSON, _ := json.Marshal(items)
+	payload3Level := []byte(`{"a":` + string(itemsJSON) + `}`)
+	limLowNodes := pipeline.DefaultLimits()
+	limLowNodes.MaxEvalNodes = 5000
+	deepMap := `{"$map":"$.a[*]","$template":{"$map":"$.a[*]","$template":{"$map":"$.a[*]","$template":"${$item}"}}}`
+	map3Prog, err := pipeline.Compile([]byte(`{"outputs":[{"format":"json","template":`+deepMap+`}]}`), limLowNodes)
+	if err != nil {
+		t.Fatalf("Compile 3-level map: %v", err)
+	}
+	if _, err := map3Prog.Evaluate(pipeline.EvalInput{Ctx: context.Background(), Payload: payload3Level}); err == nil {
+		t.Fatalf("expected MaxEvalNodes budget error on 50^3 map")
+	}
+
+	// 5. Fixed-width multi-MiB buffer (10,000 rows * 256 bytes > 1 MiB cap) fails cleanly.
+	items10k := make([]int, 10000)
+	items10kJSON, _ := json.Marshal(items10k)
+	cols := make([]map[string]any, 4)
+	for i := range cols {
+		cols[i] = map[string]any{"name": "C", "expr": "x", "width": 128}
+	}
+	colsJSON, _ := json.Marshal(cols)
+	fwBigProg, err := pipeline.Compile([]byte(`{"outputs":[{"format":"fixed_width","rows_from":"$.a[*]","columns":`+string(colsJSON)+`}]}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile big fixed_width: %v", err)
+	}
+	if _, err := fwBigProg.Evaluate(pipeline.EvalInput{Payload: []byte(`{"a":` + string(items10kJSON) + `}`)}); err == nil {
+		t.Fatalf("expected fixed_width output byte cap error")
+	}
+
+	// 6. split * outputs capped by MaxDispatchesPerEvent.
+	limFan := pipeline.DefaultLimits()
+	limFan.MaxDispatchesPerEvent = 3
+	fanProg, err := pipeline.Compile([]byte(`{"split":"$.a[*]","outputs":[{"format":"json","template":{"v":1}},{"format":"json","template":{"v":2}}]}`), limFan)
+	if err != nil {
+		t.Fatalf("Compile fan: %v", err)
+	}
+	if _, err := fanProg.Evaluate(pipeline.EvalInput{Payload: []byte(`{"a":[1,2]}`)}); !errors.Is(err, pipeline.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded on 4 dispatches > 3, got %v", err)
+	}
+
+	// 7. Chained dec_mul overflow on 1e300 fails cleanly instead of producing multi-MB big.Int.
+	mulExpr := "'1e300'"
+	for range 5 {
+		mulExpr = "dec_mul(" + mulExpr + ", " + mulExpr + ")"
+	}
+	mulProg, err := pipeline.Compile([]byte(`{"outputs":[{"format":"json","template":{"n":"${`+mulExpr+`}"}}]}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile dec_mul: %v", err)
+	}
+	if _, err := mulProg.Evaluate(pipeline.EvalInput{Payload: []byte(`{}`)}); err == nil {
+		t.Fatalf("expected decimal magnitude limit error on chained dec_mul")
+	}
+
+	// 8. Malformed XML tags, invalid content_type, and blocked custom headers are rejected at compile time.
+	badSpecs := []string{
+		`{"outputs":[{"format":"xml","xml_root":"Order\n","template":{"x":1}}]}`,
+		`{"outputs":[{"format":"xml","xml_root":"a::b","template":{"x":1}}]}`,
+		`{"outputs":[{"format":"xml","xml_root":"a:","template":{"x":1}}]}`,
+		`{"outputs":[{"format":"json","content_type":"application/json\r\nX-Evil: 1","template":{"x":1}}]}`,
+		`{"outputs":[{"format":"json","content_type":"not-a-valid-mime","template":{"x":1}}]}`,
+		`{"outputs":[{"format":"json","headers":{"Authorization":"Bearer x"},"template":{"x":1}}]}`,
+		`{"outputs":[{"format":"json","headers":{"X-Forwarded-For":"127.0.0.1"},"template":{"x":1}}]}`,
+		`{"outputs":[{"format":"json","headers":{"X-SieveHook-Signature":"sig"},"template":{"x":1}}]}`,
+	}
+	for i, raw := range badSpecs {
+		if _, err := pipeline.Compile([]byte(raw), pipeline.DefaultLimits()); err == nil {
+			t.Fatalf("bad spec #%d unexpectedly compiled: %s", i, raw)
+		}
+	}
+
+	// 9. CSV formula neutralization neutralizes =CMD|... while preserving negative decimal numbers like -19.99.
+	csvProg, err := pipeline.Compile([]byte(`{
+		"outputs": [{
+			"format": "csv",
+			"include_header": false,
+			"escape_formulas": true,
+			"columns": [
+				{"name": "cmd", "expr": "${$.cmd}"},
+				{"name": "amt", "expr": "${$.amt}"}
+			]
+		}]
+	}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile csv escape: %v", err)
+	}
+	csvRes, err := csvProg.Evaluate(pipeline.EvalInput{Payload: []byte(`{"cmd":"=CMD|' /C calc'!A0","amt":-19.99}`)})
+	if err != nil {
+		t.Fatalf("Evaluate csv escape: %v", err)
+	}
+	csvStr := strings.TrimSpace(string(csvRes.Dispatches[0].Body))
+	if !strings.HasPrefix(csvStr, "'=CMD|") || !strings.HasSuffix(csvStr, ",-19.99") {
+		t.Fatalf("unexpected csv formula escape output: %q", csvStr)
 	}
 }

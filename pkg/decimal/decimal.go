@@ -14,6 +14,7 @@ const (
 	MaxDecimalLen = 64
 	MaxDecimalExp = 300
 	MaxScale      = 18
+	MaxBigIntBits = 4096
 
 	RoundHalfUp   = "half_up"
 	RoundHalfEven = "half_even"
@@ -28,7 +29,19 @@ var (
 	ErrInvalidScale    = errors.New("invalid decimal scale")
 	ErrInvalidRounding = errors.New("invalid decimal rounding mode")
 	ErrIntegerOverflow = errors.New("integer overflow in exact decimal conversion")
+	ErrNumberTooLarge  = errors.New("decimal magnitude exceeds limit")
 )
+
+// ValidateRat bounds exact rational numerator/denominator bit sizes to prevent exponential big.Int allocations.
+func ValidateRat(r *big.Rat) error {
+	if r == nil {
+		return fmt.Errorf("%w: nil rational", ErrInvalidNumber)
+	}
+	if r.Num().BitLen() > MaxBigIntBits || r.Denom().BitLen() > MaxBigIntBits {
+		return fmt.Errorf("%w: bit length exceeds %d", ErrNumberTooLarge, MaxBigIntBits)
+	}
+	return nil
+}
 
 // Parse converts a scalar value (json.Number, string, int, int64, uint64, *big.Rat)
 // into an exact *big.Rat with bounded mantissa length and exponent magnitude.
@@ -161,6 +174,9 @@ func NormalizeRoundingMode(mode string) (string, error) {
 
 // RoundToInt rounds an exact rational r to an integer *big.Int using the specified mode.
 func RoundToInt(r *big.Rat, mode string) (*big.Int, error) {
+	if err := ValidateRat(r); err != nil {
+		return nil, err
+	}
 	m, err := NormalizeRoundingMode(mode)
 	if err != nil {
 		return nil, err
@@ -228,6 +244,9 @@ func pow10Int(scale int) (*big.Int, error) {
 
 // Round rounds r to scale decimal places and returns the rounded *big.Rat.
 func Round(r *big.Rat, scale int, mode string) (*big.Rat, error) {
+	if err := ValidateRat(r); err != nil {
+		return nil, err
+	}
 	factor, err := pow10Int(scale)
 	if err != nil {
 		return nil, err
@@ -243,6 +262,9 @@ func Round(r *big.Rat, scale int, mode string) (*big.Rat, error) {
 
 // FormatFixed formats r to an exact fixed-scale decimal string (e.g. scale=2 -> "19.99" or "-0.05").
 func FormatFixed(r *big.Rat, scale int, mode string) (string, error) {
+	if err := ValidateRat(r); err != nil {
+		return "", err
+	}
 	factor, err := pow10Int(scale)
 	if err != nil {
 		return "", err
@@ -275,8 +297,15 @@ func formatScaledInt(v *big.Int, scale int) string {
 // FormatNormalized formats r cleanly as a JSON number string with up to maxScale fractional digits,
 // stripping unnecessary trailing fractional zeros (e.g., 20.00 -> "20", 19.50 -> "19.5").
 func FormatNormalized(r *big.Rat, maxScale int) (json.Number, error) {
+	if err := ValidateRat(r); err != nil {
+		return "", err
+	}
 	if r.IsInt() {
-		return json.Number(r.Num().String()), nil
+		s := r.Num().String()
+		if len(s) > MaxDecimalLen {
+			return "", fmt.Errorf("%w: formatted length exceeds %d digits", ErrNumberTooLarge, MaxDecimalLen)
+		}
+		return json.Number(s), nil
 	}
 	if maxScale < 0 || maxScale > MaxScale {
 		maxScale = 12
@@ -297,6 +326,9 @@ func FormatNormalized(r *big.Rat, maxScale int) (json.Number, error) {
 
 // ToMinorUnits scales r by 10^scale, rounds according to mode, and returns an exact int64.
 func ToMinorUnits(r *big.Rat, scale int, mode string) (int64, error) {
+	if err := ValidateRat(r); err != nil {
+		return 0, err
+	}
 	factor, err := pow10Int(scale)
 	if err != nil {
 		return 0, err

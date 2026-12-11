@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -32,11 +33,65 @@ var (
 	ErrEval        = errors.New("expression evaluation error")
 )
 
-// EvalContext supplies scope variables, crosswalk dictionaries, and deterministic clock override.
+// EvalBudget tracks cumulative execution steps, context cancellation, and rendered output bytes.
+type EvalBudget struct {
+	Ctx            context.Context
+	MaxNodes       int
+	Nodes          int
+	MaxOutputBytes int
+	OutputBytes    int
+}
+
+// Step increments the evaluation counter and enforces context deadlines and node budgets.
+func (b *EvalBudget) Step() error {
+	if b == nil {
+		return nil
+	}
+	b.Nodes++
+	if b.Ctx != nil && (b.Nodes&63 == 0 || b.Nodes == 1) {
+		if err := b.Ctx.Err(); err != nil {
+			return fmt.Errorf("%w: evaluation canceled: %v", ErrEval, err)
+		}
+	}
+	if b.MaxNodes > 0 && b.Nodes > b.MaxNodes {
+		return fmt.Errorf("%w: evaluation step budget exceeded (%d)", ErrEval, b.MaxNodes)
+	}
+	return nil
+}
+
+// AddBytes accounts for n output bytes and fails if MaxOutputBytes is exceeded.
+func (b *EvalBudget) AddBytes(n int) error {
+	if b == nil || n <= 0 {
+		return nil
+	}
+	b.OutputBytes += n
+	if b.MaxOutputBytes > 0 && b.OutputBytes > b.MaxOutputBytes {
+		return fmt.Errorf("%w: total output exceeds %d bytes", ErrEval, b.MaxOutputBytes)
+	}
+	return nil
+}
+
+// RemainingBytes returns remaining output byte allowance, or defaultCap if smaller / unbounded.
+func (b *EvalBudget) RemainingBytes(defaultCap int) int {
+	if b == nil || b.MaxOutputBytes <= 0 {
+		return defaultCap
+	}
+	rem := b.MaxOutputBytes - b.OutputBytes
+	if rem < 0 {
+		return 0
+	}
+	if defaultCap > 0 && defaultCap < rem {
+		return defaultCap
+	}
+	return rem
+}
+
+// EvalContext supplies scope variables, crosswalk dictionaries, deterministic clock override, and shared DoS budget.
 type EvalContext struct {
-	Scope jsonpath.Scope
-	Dicts dict.Catalog
-	Now   func() time.Time
+	Scope  jsonpath.Scope
+	Dicts  dict.Catalog
+	Now    func() time.Time
+	Budget *EvalBudget
 }
 
 // CompiledString represents either a literal string, a single whole-value "${expr}" preserving exact IR type,
@@ -117,8 +172,18 @@ func CompileString(raw string) (CompiledString, error) {
 }
 
 func (cs CompiledString) Eval(ctx EvalContext) (ir.Value, error) {
+	if err := ctx.Budget.Step(); err != nil {
+		return ir.Value{}, err
+	}
 	if cs.singleExpr != nil {
-		return cs.singleExpr.eval(ctx)
+		v, err := cs.singleExpr.eval(ctx)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		if v.Kind == ir.KindString && len(v.Str) > MaxOutputStrLen {
+			return ir.Value{}, fmt.Errorf("%w: string result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+		return v, nil
 	}
 	if len(cs.segments) == 0 {
 		return ir.String(cs.raw), nil
@@ -527,6 +592,9 @@ func validateFunctionSignature(name string, argc int) error {
 }
 
 func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
+	if err := ctx.Budget.Step(); err != nil {
+		return ir.Value{}, err
+	}
 	// Lazy-evaluated control-flow builtins first
 	switch c.name {
 	case "coalesce", "default":
@@ -617,13 +685,21 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, err
 		}
-		return ir.String(strings.ToUpper(s)), nil
+		out := strings.ToUpper(s)
+		if len(out) > MaxOutputStrLen {
+			return ir.Value{}, fmt.Errorf("%w: upper result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+		return ir.String(out), nil
 	case "lower":
 		s, err := vals[0].ScalarString()
 		if err != nil {
 			return ir.Value{}, err
 		}
-		return ir.String(strings.ToLower(s)), nil
+		out := strings.ToLower(s)
+		if len(out) > MaxOutputStrLen {
+			return ir.Value{}, fmt.Errorf("%w: lower result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+		return ir.String(out), nil
 	case "trim":
 		s, err := vals[0].ScalarString()
 		if err != nil {
@@ -647,6 +723,13 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		runeLen := utf8.RuneCountInString(s)
 		if runeLen >= width {
 			return ir.String(s), nil
+		}
+		padUnitLen := utf8.RuneLen(padRune)
+		if padUnitLen <= 0 {
+			padUnitLen = 1
+		}
+		if int64(len(s))+int64(width-runeLen)*int64(padUnitLen) > int64(MaxOutputStrLen) {
+			return ir.Value{}, fmt.Errorf("%w: padded string exceeds %d bytes", ErrEval, MaxOutputStrLen)
 		}
 		padStr := strings.Repeat(string(padRune), width-runeLen)
 		if c.name == "pad_left" {
@@ -690,6 +773,24 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		newS, err := vals[2].ScalarString()
 		if err != nil {
 			return ir.Value{}, err
+		}
+		if int64(len(s)) > int64(MaxOutputStrLen) {
+			return ir.Value{}, fmt.Errorf("%w: replace input exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+		if oldS == "" {
+			slots := int64(utf8.RuneCountInString(s)) + 1
+			if int64(len(newS)) > 0 && slots > int64(MaxOutputStrLen)/int64(len(newS))+1 {
+				return ir.Value{}, fmt.Errorf("%w: replace result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+			}
+			if int64(len(s))+slots*int64(len(newS)) > int64(MaxOutputStrLen) {
+				return ir.Value{}, fmt.Errorf("%w: replace result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+			}
+		} else if len(newS) > len(oldS) {
+			count := int64(strings.Count(s, oldS))
+			growth := count * int64(len(newS)-len(oldS))
+			if growth > int64(MaxOutputStrLen)-int64(len(s)) {
+				return ir.Value{}, fmt.Errorf("%w: replace result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+			}
 		}
 		res := strings.ReplaceAll(s, oldS, newS)
 		if len(res) > MaxOutputStrLen {
@@ -743,6 +844,9 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, err
 		}
+		if bi.BitLen() > decimal.MaxBigIntBits {
+			return ir.Value{}, fmt.Errorf("%w: integer result exceeds %d bits", decimal.ErrNumberTooLarge, decimal.MaxBigIntBits)
+		}
 		return ir.Value{Kind: ir.KindNumber, Num: json.Number(bi.String())}, nil
 	case "dec_add", "dec_sub", "dec_mul":
 		a, err := decimal.Parse(vals[0].ToScalarAny())
@@ -753,6 +857,12 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, fmt.Errorf("%w: %s arg2: %v", ErrEval, c.name, err)
 		}
+		if err := decimal.ValidateRat(a); err != nil {
+			return ir.Value{}, err
+		}
+		if err := decimal.ValidateRat(b); err != nil {
+			return ir.Value{}, err
+		}
 		var res *big.Rat
 		switch c.name {
 		case "dec_add":
@@ -761,6 +871,9 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 			res = decimal.Sub(a, b)
 		default:
 			res = decimal.Mul(a, b)
+		}
+		if err := decimal.ValidateRat(res); err != nil {
+			return ir.Value{}, err
 		}
 		num, err := decimal.FormatNormalized(res, 12)
 		if err != nil {
@@ -948,6 +1061,9 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		s, err := vals[0].ScalarString()
 		if err != nil {
 			return ir.Value{}, err
+		}
+		if base64.StdEncoding.EncodedLen(len(s)) > MaxOutputStrLen {
+			return ir.Value{}, fmt.Errorf("%w: base64_enc result exceeds %d bytes", ErrEval, MaxOutputStrLen)
 		}
 		return ir.String(base64.StdEncoding.EncodeToString([]byte(s))), nil
 	case "lookup":

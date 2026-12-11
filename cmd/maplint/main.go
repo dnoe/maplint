@@ -129,7 +129,12 @@ func runEval(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	var payload []byte
 	if *inPath == "" || *inPath == "-" {
-		payload, err = io.ReadAll(stdin)
+		const maxStdinBytes = 4 << 20
+		payload, err = io.ReadAll(io.LimitReader(stdin, maxStdinBytes+1))
+		if err == nil && len(payload) > maxStdinBytes {
+			fmt.Fprintf(stderr, "read input: stdin exceeds %d bytes limit\n", maxStdinBytes)
+			return 1
+		}
 	} else {
 		payload, err = os.ReadFile(*inPath)
 	}

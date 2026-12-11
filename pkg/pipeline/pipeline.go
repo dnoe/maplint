@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -28,24 +29,32 @@ var (
 
 // Limits enforces per-plan or safety quotas when compiling and executing a mapping Program.
 type Limits struct {
-	MaxProgramBytes     int
-	MaxRules            int
-	MaxOutputsPerRoute  int
-	MaxSplitItems       int
-	MaxInlineMapEntries int
-	MaxInlineMapBytes   int
-	RequireTargetURL    bool
+	MaxProgramBytes      int
+	MaxRules             int
+	MaxOutputsPerRoute   int
+	MaxSplitItems        int
+	MaxInlineMapEntries  int
+	MaxInlineMapBytes    int
+	RequireTargetURL     bool
+	MaxDispatchesPerEvent int
+	MaxEvalNodes         int
+	MaxTotalOutputBytes  int
+	MaxDispatchBytes     int
 }
 
 func DefaultLimits() Limits {
 	return Limits{
-		MaxProgramBytes:     256 * 1024,
-		MaxRules:            32,
-		MaxOutputsPerRoute:  16,
-		MaxSplitItems:       1000,
-		MaxInlineMapEntries: 5000,
-		MaxInlineMapBytes:   128 * 1024,
-		RequireTargetURL:    false,
+		MaxProgramBytes:      256 * 1024,
+		MaxRules:             32,
+		MaxOutputsPerRoute:   16,
+		MaxSplitItems:        1000,
+		MaxInlineMapEntries:  5000,
+		MaxInlineMapBytes:    128 * 1024,
+		RequireTargetURL:     false,
+		MaxDispatchesPerEvent: 1000,
+		MaxEvalNodes:         250000,
+		MaxTotalOutputBytes:  8 << 20,
+		MaxDispatchBytes:     1 << 20,
 	}
 }
 
@@ -111,11 +120,12 @@ type Dispatch struct {
 }
 
 type EvalInput struct {
+	Ctx         context.Context
 	Payload     []byte
 	Headers     http.Header
 	SharedDicts map[string]dict.Table
-	Now         func() time.Time
 	IncludeBody bool
+	Now         func() time.Time
 }
 
 type EvalResult struct {
@@ -360,10 +370,15 @@ func validateHeaderName(k string) error {
 			return fmt.Errorf("%w: illegal character in header name", ErrInvalidProgram)
 		}
 	}
-	// Block hop-by-hop / hostile header overrides
+	// Block hop-by-hop, proxy, auth, and signature header overrides.
 	switch strings.ToLower(k) {
-	case "host", "content-length", "transfer-encoding", "connection", "upgrade":
-		return fmt.Errorf("%w: restricted hop-by-hop header %q", ErrInvalidProgram, k)
+	case "host", "content-length", "transfer-encoding", "connection", "upgrade",
+		"te", "trailer", "keep-alive", "proxy-connection", "proxy-authenticate",
+		"proxy-authorization", "authorization", "cookie",
+		"x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded",
+		"x-hook-signature", "x-hook-hop-count",
+		"x-maphook-signature", "x-sievehook-signature", "x-spoolhook-signature":
+		return fmt.Errorf("%w: restricted header %q", ErrInvalidProgram, k)
 	}
 	return nil
 }
@@ -396,6 +411,24 @@ func (p *CompiledProgram) Evaluate(in EvalInput) (EvalResult, error) {
 	res := EvalResult{
 		Trace:      make([]RuleTrace, 0, len(p.Rules)),
 		Dispatches: make([]Dispatch, 0, p.TotalOutputs),
+	}
+
+	maxNodes := p.Limits.MaxEvalNodes
+	if maxNodes <= 0 {
+		maxNodes = 250000
+	}
+	maxTotalBytes := p.Limits.MaxTotalOutputBytes
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = 8 << 20
+	}
+	maxDispatchBytes := p.Limits.MaxDispatchBytes
+	if maxDispatchBytes <= 0 {
+		maxDispatchBytes = render.DefaultMaxDispatchBytes
+	}
+	budget := &expr.EvalBudget{
+		Ctx:            in.Ctx,
+		MaxNodes:       maxNodes,
+		MaxOutputBytes: maxTotalBytes,
 	}
 
 	for _, rule := range p.Rules {
@@ -443,11 +476,21 @@ func (p *CompiledProgram) Evaluate(in EvalInput) (EvalResult, error) {
 
 		for splitIdx, sc := range itemScopes {
 			evalCtx := expr.EvalContext{
-				Scope: sc,
-				Dicts: catalog,
-				Now:   in.Now,
+				Scope:  sc,
+				Dicts:  catalog,
+				Now:    in.Now,
+				Budget: budget,
 			}
 			for _, out := range rule.Outputs {
+				if p.Limits.MaxDispatchesPerEvent > 0 && len(res.Dispatches) >= p.Limits.MaxDispatchesPerEvent {
+					return EvalResult{}, fmt.Errorf("%w: dispatches exceed limit (%d)", ErrLimitExceeded, p.Limits.MaxDispatchesPerEvent)
+				}
+				origMax := out.Renderer.MaxBytes
+				if maxDispatchBytes > 0 && (origMax <= 0 || maxDispatchBytes < origMax) {
+					rCopy := *out.Renderer
+					rCopy.MaxBytes = maxDispatchBytes
+					out.Renderer = &rCopy
+				}
 				body, ct, err := out.Renderer.Render(evalCtx)
 				if err != nil {
 					return EvalResult{}, err
@@ -460,7 +503,15 @@ func (p *CompiledProgram) Evaluate(in EvalInput) (EvalResult, error) {
 						if err != nil {
 							return EvalResult{}, err
 						}
-						hv = strings.ReplaceAll(strings.ReplaceAll(hv, "\r", ""), "\n", "")
+						hv = strings.Map(func(r rune) rune {
+							if r < 0x20 || r == 0x7f {
+								return -1
+							}
+							return r
+						}, hv)
+						if len(hv) > 4096 {
+							hv = hv[:4096]
+						}
 						if hv != "" {
 							evalHdrs[ch.Name] = hv
 						}

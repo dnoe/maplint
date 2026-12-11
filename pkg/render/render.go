@@ -6,11 +6,13 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"mime"
 	"net/url"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/dnoe/maplint/pkg/decimal"
 	"github.com/dnoe/maplint/pkg/expr"
 	"github.com/dnoe/maplint/pkg/ir"
 	"github.com/dnoe/maplint/pkg/jsonpath"
@@ -26,16 +28,19 @@ const (
 	FormatXML        = "xml"
 	FormatForm       = "form"
 
-	MaxTemplateDepth = 24
-	MaxColumns       = 256
-	MaxColumnWidth   = 4096
-	MaxRenderedRows  = 10000
+	MaxTemplateDepth        = 24
+	MaxMapNesting           = 3
+	MaxColumns              = 256
+	MaxColumnWidth          = 4096
+	MaxRenderedRows         = 10000
+	DefaultMaxDispatchBytes = 1 << 20
 )
 
 var (
 	ErrInvalidTemplate = errors.New("invalid output template")
 	ErrRender          = errors.New("output render error")
 	ErrColumnOverflow  = errors.New("fixed-width column value exceeds width")
+	ErrOutputTooLarge  = errors.New("rendered output exceeds size limit")
 )
 
 // CompiledTemplate represents a pre-compiled output-shaped tree template.
@@ -73,10 +78,10 @@ type compiledIfDirective struct {
 
 // CompileTemplate compiles an ir.Value output-shaped template into a fast CompiledTemplate.
 func CompileTemplate(v ir.Value, omitNulls bool) (*CompiledTemplate, error) {
-	return compileTemplateNode(v, omitNulls, 0)
+	return compileTemplateNode(v, omitNulls, 0, 0)
 }
 
-func compileTemplateNode(v ir.Value, omitNulls bool, depth int) (*CompiledTemplate, error) {
+func compileTemplateNode(v ir.Value, omitNulls bool, depth, mapDepth int) (*CompiledTemplate, error) {
 	if depth > MaxTemplateDepth {
 		return nil, fmt.Errorf("%w: template depth exceeds %d", ErrInvalidTemplate, MaxTemplateDepth)
 	}
@@ -96,7 +101,7 @@ func compileTemplateNode(v ir.Value, omitNulls bool, depth int) (*CompiledTempla
 	case ir.KindArray:
 		items := make([]*CompiledTemplate, len(v.Arr))
 		for i, el := range v.Arr {
-			ct, err := compileTemplateNode(el, omitNulls, depth+1)
+			ct, err := compileTemplateNode(el, omitNulls, depth+1, mapDepth)
 			if err != nil {
 				return nil, err
 			}
@@ -105,10 +110,10 @@ func compileTemplateNode(v ir.Value, omitNulls bool, depth int) (*CompiledTempla
 		return &CompiledTemplate{kind: ir.KindArray, arrItems: items}, nil
 	case ir.KindObject:
 		if mapVal, hasMap := v.Get("$map"); hasMap {
-			return compileMapDirective(v, mapVal, omitNulls, depth)
+			return compileMapDirective(v, mapVal, omitNulls, depth, mapDepth)
 		}
 		if ifVal, hasIf := v.Get("$if"); hasIf {
-			return compileIfDirective(v, ifVal, omitNulls, depth)
+			return compileIfDirective(v, ifVal, omitNulls, depth, mapDepth)
 		}
 		localOmit := omitNulls
 		if omVal, hasOmit := v.Get("$omit_nulls"); hasOmit && omVal.Kind == ir.KindBool {
@@ -119,7 +124,7 @@ func compileTemplateNode(v ir.Value, omitNulls bool, depth int) (*CompiledTempla
 			if f.Key == "$omit_nulls" {
 				continue
 			}
-			ct, err := compileTemplateNode(f.Val, localOmit, depth+1)
+			ct, err := compileTemplateNode(f.Val, localOmit, depth+1, mapDepth)
 			if err != nil {
 				return nil, fmt.Errorf("field %q: %w", f.Key, err)
 			}
@@ -131,7 +136,10 @@ func compileTemplateNode(v ir.Value, omitNulls bool, depth int) (*CompiledTempla
 	}
 }
 
-func compileMapDirective(v ir.Value, mapVal ir.Value, omitNulls bool, depth int) (*CompiledTemplate, error) {
+func compileMapDirective(v ir.Value, mapVal ir.Value, omitNulls bool, depth, mapDepth int) (*CompiledTemplate, error) {
+	if mapDepth+1 > MaxMapNesting {
+		return nil, fmt.Errorf("%w: '$map' nesting depth exceeds max %d", ErrInvalidTemplate, MaxMapNesting)
+	}
 	if mapVal.Kind != ir.KindString {
 		return nil, fmt.Errorf("%w: '$map' must be a JSONPath string", ErrInvalidTemplate)
 	}
@@ -157,7 +165,7 @@ func compileMapDirective(v ir.Value, mapVal ir.Value, omitNulls bool, depth int)
 	if !ok {
 		return nil, fmt.Errorf("%w: '$map' requires '$template'", ErrInvalidTemplate)
 	}
-	itemCT, err := compileTemplateNode(tmplVal, omitNulls, depth+1)
+	itemCT, err := compileTemplateNode(tmplVal, omitNulls, depth+1, mapDepth+1)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +180,7 @@ func compileMapDirective(v ir.Value, mapVal ir.Value, omitNulls bool, depth int)
 	}, nil
 }
 
-func compileIfDirective(v ir.Value, ifVal ir.Value, omitNulls bool, depth int) (*CompiledTemplate, error) {
+func compileIfDirective(v ir.Value, ifVal ir.Value, omitNulls bool, depth, mapDepth int) (*CompiledTemplate, error) {
 	spec := &compiledIfDirective{}
 	switch ifVal.Kind {
 	case ir.KindObject:
@@ -195,12 +203,12 @@ func compileIfDirective(v ir.Value, ifVal ir.Value, omitNulls bool, depth int) (
 		return nil, fmt.Errorf("%w: '$if' requires '$then'", ErrInvalidTemplate)
 	}
 	var err error
-	spec.thenTmpl, err = compileTemplateNode(thenVal, omitNulls, depth+1)
+	spec.thenTmpl, err = compileTemplateNode(thenVal, omitNulls, depth+1, mapDepth)
 	if err != nil {
 		return nil, err
 	}
 	if elseVal, hasElse := v.Get("$else"); hasElse {
-		spec.elseTmpl, err = compileTemplateNode(elseVal, omitNulls, depth+1)
+		spec.elseTmpl, err = compileTemplateNode(elseVal, omitNulls, depth+1, mapDepth)
 		if err != nil {
 			return nil, err
 		}
@@ -210,6 +218,9 @@ func compileIfDirective(v ir.Value, ifVal ir.Value, omitNulls bool, depth int) (
 
 // Eval evaluates the compiled output-shaped template into an ordered ir.Value.
 func (ct *CompiledTemplate) Eval(ctx expr.EvalContext) (ir.Value, bool, error) {
+	if err := ctx.Budget.Step(); err != nil {
+		return ir.Value{}, false, err
+	}
 	if ct.mapSpec != nil {
 		items := ct.mapSpec.source.EvalSequence(ctx.Scope)
 		if len(items) > MaxRenderedRows {
@@ -217,6 +228,9 @@ func (ct *CompiledTemplate) Eval(ctx expr.EvalContext) (ir.Value, bool, error) {
 		}
 		out := make([]ir.Value, 0, len(items))
 		for idx, elem := range items {
+			if err := ctx.Budget.Step(); err != nil {
+				return ir.Value{}, false, err
+			}
 			childCtx := withBoundVar(ctx, ct.mapSpec.asVar, elem, ct.mapSpec.indexVar, ir.MustInt64(int64(idx)))
 			if ct.mapSpec.filter != nil && !ct.mapSpec.filter.Eval(childCtx.Scope) {
 				continue
@@ -341,12 +355,15 @@ type CompiledRenderer struct {
 	TrailerColumns []CompiledColumn
 	Delimiter      rune
 	IncludeHeader  bool
+	EscapeFormulas bool
 	LineEnding     string
 
 	// XML options
 	XMLRoot        string
 	XMLItemTag     string
 	XMLDeclaration bool
+
+	MaxBytes int
 }
 
 func NormalizeFormat(raw string) (string, error) {
@@ -384,12 +401,14 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 	r := &CompiledRenderer{
 		Format:         format,
 		IncludeHeader:  true,
+		EscapeFormulas: true,
 		LineEnding:     "\n",
 		Delimiter:      ',',
 		RowVar:         "item",
 		XMLRoot:        "envelope",
 		XMLItemTag:     "item",
 		XMLDeclaration: true,
+		MaxBytes:       DefaultMaxDispatchBytes,
 	}
 
 	if pv, ok := specObj.Get("pretty"); ok && pv.Kind == ir.KindBool {
@@ -464,6 +483,9 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 		}
 		if ih, ok := specObj.Get("include_header"); ok && ih.Kind == ir.KindBool {
 			r.IncludeHeader = ih.Bool
+		}
+		if ef, ok := specObj.Get("escape_formulas"); ok && ef.Kind == ir.KindBool {
+			r.EscapeFormulas = ef.Bool
 		}
 		colsVal, ok := specObj.Get("columns")
 		if !ok {
@@ -542,7 +564,15 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 	}
 
 	if ctOverride, ok := specObj.Get("content_type"); ok && ctOverride.Kind == ir.KindString && strings.TrimSpace(ctOverride.Str) != "" {
-		r.ContentType = strings.TrimSpace(ctOverride.Str)
+		rawCT := ctOverride.Str
+		if strings.ContainsAny(rawCT, "\r\n\x00") || rawCT != sanitizeControlChars(rawCT) {
+			return nil, fmt.Errorf("%w: invalid characters in content_type", ErrInvalidTemplate)
+		}
+		trimmedCT := strings.TrimSpace(rawCT)
+		if mt, _, err := mime.ParseMediaType(trimmedCT); err != nil || !strings.Contains(mt, "/") {
+			return nil, fmt.Errorf("%w: invalid content_type %q", ErrInvalidTemplate, trimmedCT)
+		}
+		r.ContentType = trimmedCT
 	}
 	return r, nil
 }
@@ -617,16 +647,121 @@ func compileColumns(v ir.Value, requireWidth bool) ([]CompiledColumn, error) {
 	return out, nil
 }
 
+type limitedBuffer struct {
+	buf    bytes.Buffer
+	max    int
+	budget *expr.EvalBudget
+	err    error
+}
+
+func newLimitedBuffer(ctx expr.EvalContext, maxBytes int) *limitedBuffer {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxDispatchBytes
+	}
+	if ctx.Budget != nil {
+		if rem := ctx.Budget.RemainingBytes(maxBytes); rem < maxBytes {
+			maxBytes = rem
+		}
+	}
+	return &limitedBuffer{max: maxBytes, budget: ctx.Budget}
+}
+
+func (lb *limitedBuffer) checkAdd(n int) error {
+	if lb.err != nil {
+		return lb.err
+	}
+	if n <= 0 {
+		return nil
+	}
+	if lb.max >= 0 && lb.buf.Len()+n > lb.max {
+		lb.err = fmt.Errorf("%w: rendered payload exceeds byte cap", ErrOutputTooLarge)
+		return lb.err
+	}
+	if err := lb.budget.AddBytes(n); err != nil {
+		lb.err = err
+		return err
+	}
+	return nil
+}
+
+func (lb *limitedBuffer) Write(p []byte) (int, error) {
+	if err := lb.checkAdd(len(p)); err != nil {
+		return 0, err
+	}
+	return lb.buf.Write(p)
+}
+
+func (lb *limitedBuffer) WriteByte(c byte) error {
+	if err := lb.checkAdd(1); err != nil {
+		return err
+	}
+	return lb.buf.WriteByte(c)
+}
+
+func (lb *limitedBuffer) WriteString(s string) (int, error) {
+	if err := lb.checkAdd(len(s)); err != nil {
+		return 0, err
+	}
+	return lb.buf.WriteString(s)
+}
+
+func (lb *limitedBuffer) Bytes() []byte {
+	return lb.buf.Bytes()
+}
+
+func sanitizeControlChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// escapeCSVFormula neutralizes spreadsheet formula injection while preserving signed numbers (e.g., -19.99).
+func escapeCSVFormula(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '@', '\t', '\r':
+		return "'" + s
+	case '-':
+		if err := decimal.ValidateSyntax(s); err == nil {
+			return s
+		}
+		return "'" + s
+	default:
+		return s
+	}
+}
+
 // Render evaluates and serializes an output payload according to the compiled format rules.
 func (r *CompiledRenderer) Render(ctx expr.EvalContext) ([]byte, string, error) {
+	maxBytes := r.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxDispatchBytes
+	}
+	if ctx.Budget != nil {
+		rem := ctx.Budget.RemainingBytes(maxBytes)
+		if rem < maxBytes {
+			maxBytes = rem
+		}
+	}
 	switch r.Format {
 	case FormatJSON:
 		val, _, err := r.Template.Eval(ctx)
 		if err != nil {
 			return nil, "", err
 		}
-		b, err := ir.EncodeJSON(val, r.Pretty)
-		return b, r.ContentType, err
+		b, err := ir.EncodeJSONBounded(val, r.Pretty, maxBytes)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := ctx.Budget.AddBytes(len(b)); err != nil {
+			return nil, "", err
+		}
+		return b, r.ContentType, nil
 
 	case FormatNDJSON:
 		return r.renderNDJSON(ctx)
@@ -642,7 +777,7 @@ func (r *CompiledRenderer) Render(ctx expr.EvalContext) ([]byte, string, error) 
 		if err != nil {
 			return nil, "", err
 		}
-		b, err := r.encodeXML(val)
+		b, err := r.encodeXML(ctx, val)
 		return b, r.ContentType, err
 
 	case FormatForm:
@@ -650,7 +785,7 @@ func (r *CompiledRenderer) Render(ctx expr.EvalContext) ([]byte, string, error) 
 		if err != nil {
 			return nil, "", err
 		}
-		b, err := encodeForm(val)
+		b, err := encodeForm(ctx, val, maxBytes)
 		return b, r.ContentType, err
 
 	default:
@@ -682,13 +817,16 @@ func (r *CompiledRenderer) resolveRowContexts(ctx expr.EvalContext) ([]expr.Eval
 }
 
 func (r *CompiledRenderer) renderNDJSON(ctx expr.EvalContext) ([]byte, string, error) {
-	var buf bytes.Buffer
+	lb := newLimitedBuffer(ctx, r.MaxBytes)
 	if r.RowsFrom != nil {
 		rows, err := r.resolveRowContexts(ctx)
 		if err != nil {
 			return nil, "", err
 		}
 		for _, rowCtx := range rows {
+			if err := ctx.Budget.Step(); err != nil {
+				return nil, "", err
+			}
 			v, include, err := r.Template.Eval(rowCtx)
 			if err != nil {
 				return nil, "", err
@@ -696,14 +834,18 @@ func (r *CompiledRenderer) renderNDJSON(ctx expr.EvalContext) ([]byte, string, e
 			if !include {
 				continue
 			}
-			line, err := ir.EncodeJSON(v, false)
+			line, err := ir.EncodeJSONBounded(v, false, DefaultMaxDispatchBytes)
 			if err != nil {
 				return nil, "", err
 			}
-			buf.Write(line)
-			buf.WriteString(r.LineEnding)
+			if _, err := lb.Write(line); err != nil {
+				return nil, "", err
+			}
+			if _, err := lb.WriteString(r.LineEnding); err != nil {
+				return nil, "", err
+			}
 		}
-		return buf.Bytes(), r.ContentType, nil
+		return lb.Bytes(), r.ContentType, nil
 	}
 
 	val, _, err := r.Template.Eval(ctx)
@@ -712,22 +854,33 @@ func (r *CompiledRenderer) renderNDJSON(ctx expr.EvalContext) ([]byte, string, e
 	}
 	if val.Kind == ir.KindArray {
 		for _, el := range val.Arr {
-			line, err := ir.EncodeJSON(el, false)
+			if err := ctx.Budget.Step(); err != nil {
+				return nil, "", err
+			}
+			line, err := ir.EncodeJSONBounded(el, false, DefaultMaxDispatchBytes)
 			if err != nil {
 				return nil, "", err
 			}
-			buf.Write(line)
-			buf.WriteString(r.LineEnding)
+			if _, err := lb.Write(line); err != nil {
+				return nil, "", err
+			}
+			if _, err := lb.WriteString(r.LineEnding); err != nil {
+				return nil, "", err
+			}
 		}
-		return buf.Bytes(), r.ContentType, nil
+		return lb.Bytes(), r.ContentType, nil
 	}
-	line, err := ir.EncodeJSON(val, false)
+	line, err := ir.EncodeJSONBounded(val, false, DefaultMaxDispatchBytes)
 	if err != nil {
 		return nil, "", err
 	}
-	buf.Write(line)
-	buf.WriteString(r.LineEnding)
-	return buf.Bytes(), r.ContentType, nil
+	if _, err := lb.Write(line); err != nil {
+		return nil, "", err
+	}
+	if _, err := lb.WriteString(r.LineEnding); err != nil {
+		return nil, "", err
+	}
+	return lb.Bytes(), r.ContentType, nil
 }
 
 func (r *CompiledRenderer) renderCSV(ctx expr.EvalContext) ([]byte, string, error) {
@@ -735,8 +888,8 @@ func (r *CompiledRenderer) renderCSV(ctx expr.EvalContext) ([]byte, string, erro
 	if err != nil {
 		return nil, "", err
 	}
-	var buf bytes.Buffer
-	w := csv.NewWriter(&buf)
+	lb := newLimitedBuffer(ctx, r.MaxBytes)
+	w := csv.NewWriter(lb)
 	w.Comma = r.Delimiter
 	w.UseCRLF = r.LineEnding == "\r\n"
 
@@ -744,6 +897,9 @@ func (r *CompiledRenderer) renderCSV(ctx expr.EvalContext) ([]byte, string, erro
 		hdr := make([]string, len(r.Columns))
 		for i, c := range r.Columns {
 			hdr[i] = c.Name
+			if r.EscapeFormulas {
+				hdr[i] = escapeCSVFormula(hdr[i])
+			}
 		}
 		if err := w.Write(hdr); err != nil {
 			return nil, "", err
@@ -752,10 +908,16 @@ func (r *CompiledRenderer) renderCSV(ctx expr.EvalContext) ([]byte, string, erro
 
 	rec := make([]string, len(r.Columns))
 	for _, rowCtx := range rows {
+		if err := ctx.Budget.Step(); err != nil {
+			return nil, "", err
+		}
 		for i, c := range r.Columns {
 			s, err := c.Expr.EvalString(rowCtx)
 			if err != nil {
 				return nil, "", err
+			}
+			if r.EscapeFormulas {
+				s = escapeCSVFormula(s)
 			}
 			rec[i] = s
 		}
@@ -767,7 +929,7 @@ func (r *CompiledRenderer) renderCSV(ctx expr.EvalContext) ([]byte, string, erro
 	if err := w.Error(); err != nil {
 		return nil, "", err
 	}
-	return buf.Bytes(), r.ContentType, nil
+	return lb.Bytes(), r.ContentType, nil
 }
 
 func (r *CompiledRenderer) renderFixedWidth(ctx expr.EvalContext) ([]byte, string, error) {
@@ -775,28 +937,31 @@ func (r *CompiledRenderer) renderFixedWidth(ctx expr.EvalContext) ([]byte, strin
 	if err != nil {
 		return nil, "", err
 	}
-	var buf bytes.Buffer
+	lb := newLimitedBuffer(ctx, r.MaxBytes)
 	rowCountCtx := withBoundVar(ctx, "row_count", ir.MustInt64(int64(len(rows))), "", ir.Null())
 
 	if len(r.HeaderColumns) > 0 {
-		if err := writeFixedLine(&buf, r.HeaderColumns, rowCountCtx, r.LineEnding); err != nil {
+		if err := writeFixedLine(lb, r.HeaderColumns, rowCountCtx, r.LineEnding); err != nil {
 			return nil, "", err
 		}
 	}
 	for _, rowCtx := range rows {
-		if err := writeFixedLine(&buf, r.Columns, rowCtx, r.LineEnding); err != nil {
+		if err := ctx.Budget.Step(); err != nil {
+			return nil, "", err
+		}
+		if err := writeFixedLine(lb, r.Columns, rowCtx, r.LineEnding); err != nil {
 			return nil, "", err
 		}
 	}
 	if len(r.TrailerColumns) > 0 {
-		if err := writeFixedLine(&buf, r.TrailerColumns, rowCountCtx, r.LineEnding); err != nil {
+		if err := writeFixedLine(lb, r.TrailerColumns, rowCountCtx, r.LineEnding); err != nil {
 			return nil, "", err
 		}
 	}
-	return buf.Bytes(), r.ContentType, nil
+	return lb.Bytes(), r.ContentType, nil
 }
 
-func writeFixedLine(buf *bytes.Buffer, cols []CompiledColumn, ctx expr.EvalContext, lineEnding string) error {
+func writeFixedLine(lb *limitedBuffer, cols []CompiledColumn, ctx expr.EvalContext, lineEnding string) error {
 	for _, c := range cols {
 		raw, err := c.Expr.EvalString(ctx)
 		if err != nil {
@@ -817,37 +982,59 @@ func writeFixedLine(buf *bytes.Buffer, cols []CompiledColumn, ctx expr.EvalConte
 		}
 		padCount := c.Width - len(runes)
 		if padCount == 0 {
-			buf.WriteString(string(runes))
+			if _, err := lb.WriteString(string(runes)); err != nil {
+				return err
+			}
 			continue
 		}
 		padStr := strings.Repeat(string(c.Pad), padCount)
 		if c.Align == "right" {
-			buf.WriteString(padStr)
-			buf.WriteString(string(runes))
+			if _, err := lb.WriteString(padStr); err != nil {
+				return err
+			}
+			if _, err := lb.WriteString(string(runes)); err != nil {
+				return err
+			}
 		} else {
-			buf.WriteString(string(runes))
-			buf.WriteString(padStr)
+			if _, err := lb.WriteString(string(runes)); err != nil {
+				return err
+			}
+			if _, err := lb.WriteString(padStr); err != nil {
+				return err
+			}
 		}
 	}
-	buf.WriteString(lineEnding)
+	if _, err := lb.WriteString(lineEnding); err != nil {
+		return err
+	}
 	return nil
 }
 
-func (r *CompiledRenderer) encodeXML(v ir.Value) ([]byte, error) {
-	var buf bytes.Buffer
+func (r *CompiledRenderer) encodeXML(ctx expr.EvalContext, v ir.Value) ([]byte, error) {
+	lb := newLimitedBuffer(ctx, r.MaxBytes)
 	if r.XMLDeclaration {
-		buf.WriteString(`<?xml version="1.0" encoding="UTF-8"?>`)
+		if _, err := lb.WriteString(`<?xml version="1.0" encoding="UTF-8"?>`); err != nil {
+			return nil, err
+		}
 		if r.Pretty {
-			buf.WriteByte('\n')
+			if err := lb.WriteByte('\n'); err != nil {
+				return nil, err
+			}
 		}
 	}
-	if err := r.writeXMLElement(&buf, r.XMLRoot, v, 0); err != nil {
+	if err := r.writeXMLElement(lb, r.XMLRoot, v, 0); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	if lb.err != nil {
+		return nil, lb.err
+	}
+	return lb.Bytes(), nil
 }
 
-func (r *CompiledRenderer) writeXMLElement(buf *bytes.Buffer, tag string, v ir.Value, indent int) error {
+func (r *CompiledRenderer) writeXMLElement(buf *limitedBuffer, tag string, v ir.Value, indent int) error {
+	if buf.err != nil {
+		return buf.err
+	}
 	if err := validateXMLName(tag); err != nil {
 		return err
 	}
@@ -1002,14 +1189,22 @@ func (r *CompiledRenderer) writeXMLElement(buf *bytes.Buffer, tag string, v ir.V
 }
 
 func validateXMLName(name string) error {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
-		return fmt.Errorf("%w: empty XML tag/attribute name", ErrInvalidTemplate)
+	if name == "" || name != strings.TrimSpace(name) {
+		return fmt.Errorf("%w: invalid XML tag/attribute name %q", ErrInvalidTemplate, name)
 	}
-	for i := 0; i < len(trimmed); i++ {
-		c := trimmed[i]
+	colonCount := 0
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == ':' {
+			colonCount++
+			if colonCount > 1 || i == 0 || i == len(name)-1 {
+				return fmt.Errorf("%w: invalid XML identifier %q", ErrInvalidTemplate, name)
+			}
+			continue
+		}
+		startOfPart := i == 0 || name[i-1] == ':'
 		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
-			(i > 0 && ((c >= '0' && c <= '9') || c == '-' || c == '.' || c == ':'))
+			(!startOfPart && ((c >= '0' && c <= '9') || c == '-' || c == '.'))
 		if !ok {
 			return fmt.Errorf("%w: invalid XML identifier %q", ErrInvalidTemplate, name)
 		}
@@ -1017,18 +1212,19 @@ func validateXMLName(name string) error {
 	return nil
 }
 
-func encodeForm(v ir.Value) ([]byte, error) {
+func encodeForm(ctx expr.EvalContext, v ir.Value, maxBytes int) ([]byte, error) {
 	if v.Kind != ir.KindObject {
 		return nil, fmt.Errorf("%w: form output requires an object value", ErrRender)
 	}
-	var pairs []string
-	if err := flattenForm("", v, &pairs); err != nil {
+	lb := newLimitedBuffer(ctx, maxBytes)
+	first := true
+	if err := flattenForm("", v, lb, &first); err != nil {
 		return nil, err
 	}
-	return []byte(strings.Join(pairs, "&")), nil
+	return lb.Bytes(), nil
 }
 
-func flattenForm(prefix string, v ir.Value, pairs *[]string) error {
+func flattenForm(prefix string, v ir.Value, lb *limitedBuffer, first *bool) error {
 	switch v.Kind {
 	case ir.KindObject:
 		for _, f := range v.Fields {
@@ -1036,25 +1232,41 @@ func flattenForm(prefix string, v ir.Value, pairs *[]string) error {
 			if prefix != "" {
 				key = prefix + "." + f.Key
 			}
-			if err := flattenForm(key, f.Val, pairs); err != nil {
+			if err := flattenForm(key, f.Val, lb, first); err != nil {
 				return err
 			}
 		}
 	case ir.KindArray:
 		for i, el := range v.Arr {
 			key := fmt.Sprintf("%s[%d]", prefix, i)
-			if err := flattenForm(key, el, pairs); err != nil {
+			if err := flattenForm(key, el, lb, first); err != nil {
 				return err
 			}
 		}
 	case ir.KindNull:
-		*pairs = append(*pairs, url.QueryEscape(prefix)+"=")
+		if !*first {
+			if err := lb.WriteByte('&'); err != nil {
+				return err
+			}
+		}
+		*first = false
+		if _, err := lb.WriteString(url.QueryEscape(prefix) + "="); err != nil {
+			return err
+		}
 	default:
 		s, err := v.ScalarString()
 		if err != nil {
 			return err
 		}
-		*pairs = append(*pairs, url.QueryEscape(prefix)+"="+url.QueryEscape(s))
+		if !*first {
+			if err := lb.WriteByte('&'); err != nil {
+				return err
+			}
+		}
+		*first = false
+		if _, err := lb.WriteString(url.QueryEscape(prefix) + "=" + url.QueryEscape(s)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -12,11 +12,15 @@ import (
 	"github.com/dnoe/maplint/pkg/decimal"
 )
 
-const MaxDepth = 32
+const (
+	MaxDepth             = 32
+	MaxScalarStringBytes = 256 << 10
+)
 
 var (
-	ErrInvalidJSON = errors.New("invalid JSON document")
-	ErrMaxDepth    = errors.New("JSON nesting exceeds maximum depth")
+	ErrInvalidJSON    = errors.New("invalid JSON document")
+	ErrMaxDepth       = errors.New("JSON nesting exceeds maximum depth")
+	ErrOutputTooLarge = errors.New("output exceeds size limit")
 )
 
 type Kind uint8
@@ -123,9 +127,12 @@ func (v Value) ScalarString() (string, error) {
 	case KindNumber:
 		return v.Num.String(), nil
 	case KindString:
+		if len(v.Str) > MaxScalarStringBytes {
+			return "", fmt.Errorf("%w: string exceeds %d bytes", ErrOutputTooLarge, MaxScalarStringBytes)
+		}
 		return v.Str, nil
 	default:
-		b, err := EncodeJSON(v, false)
+		b, err := EncodeJSONBounded(v, false, MaxScalarStringBytes)
 		if err != nil {
 			return "", err
 		}
@@ -282,16 +289,69 @@ func decodeFromToken(dec *json.Decoder, tok json.Token, depth int) (Value, error
 	}
 }
 
-// EncodeJSON serializes Value into deterministic JSON bytes preserving exact field order and json.Number literals.
-func EncodeJSON(v Value, pretty bool) ([]byte, error) {
-	var buf bytes.Buffer
-	if err := writeJSON(&buf, v, pretty, 0); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+type boundedWriter struct {
+	buf bytes.Buffer
+	max int
+	err error
 }
 
-func writeJSON(buf *bytes.Buffer, v Value, pretty bool, indent int) error {
+func (bw *boundedWriter) Write(p []byte) (int, error) {
+	if bw.err != nil {
+		return 0, bw.err
+	}
+	if bw.max > 0 && bw.buf.Len()+len(p) > bw.max {
+		bw.err = fmt.Errorf("%w: encoded JSON exceeds %d bytes", ErrOutputTooLarge, bw.max)
+		return 0, bw.err
+	}
+	return bw.buf.Write(p)
+}
+
+func (bw *boundedWriter) WriteByte(c byte) error {
+	if bw.err != nil {
+		return bw.err
+	}
+	if bw.max > 0 && bw.buf.Len()+1 > bw.max {
+		bw.err = fmt.Errorf("%w: encoded JSON exceeds %d bytes", ErrOutputTooLarge, bw.max)
+		return bw.err
+	}
+	return bw.buf.WriteByte(c)
+}
+
+func (bw *boundedWriter) WriteString(s string) (int, error) {
+	if bw.err != nil {
+		return 0, bw.err
+	}
+	if bw.max > 0 && bw.buf.Len()+len(s) > bw.max {
+		bw.err = fmt.Errorf("%w: encoded JSON exceeds %d bytes", ErrOutputTooLarge, bw.max)
+		return 0, bw.err
+	}
+	return bw.buf.WriteString(s)
+}
+
+// EncodeJSON serializes Value into deterministic JSON bytes preserving exact field order and json.Number literals.
+func EncodeJSON(v Value, pretty bool) ([]byte, error) {
+	return EncodeJSONBounded(v, pretty, 0)
+}
+
+// EncodeJSONBounded serializes Value into JSON while enforcing an upper bound when maxBytes > 0.
+func EncodeJSONBounded(v Value, pretty bool, maxBytes int) ([]byte, error) {
+	bw := &boundedWriter{max: maxBytes}
+	if err := writeJSON(bw, v, pretty, 0); err != nil {
+		return nil, err
+	}
+	if bw.err != nil {
+		return nil, bw.err
+	}
+	return bw.buf.Bytes(), nil
+}
+
+type jsonSink interface {
+	Write(p []byte) (int, error)
+	WriteByte(c byte) error
+	WriteString(s string) (int, error)
+}
+
+func writeJSON(buf jsonSink, v Value, pretty bool, indent int) error {
 	switch v.Kind {
 	case KindNull:
 		buf.WriteString("null")
@@ -367,13 +427,13 @@ func writeJSON(buf *bytes.Buffer, v Value, pretty bool, indent int) error {
 	return nil
 }
 
-func writeIndent(buf *bytes.Buffer, level int) {
+func writeIndent(buf jsonSink, level int) {
 	for i := 0; i < level; i++ {
-		buf.WriteString("  ")
+		_, _ = buf.WriteString("  ")
 	}
 }
 
-func writeJSONString(buf *bytes.Buffer, s string) {
+func writeJSONString(buf jsonSink, s string) {
 	// json.Marshal on string never uses float arithmetic; DisableEscapeHTML equivalent below keeps '<', '>', '&' clean.
 	var tmp bytes.Buffer
 	enc := json.NewEncoder(&tmp)
@@ -383,5 +443,5 @@ func writeJSONString(buf *bytes.Buffer, s string) {
 	if len(b) > 0 && b[len(b)-1] == '\n' {
 		b = b[:len(b)-1]
 	}
-	buf.Write(b)
+	_, _ = buf.Write(b)
 }
