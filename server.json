@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.dnoe/maplint",
+  "title": "MapLint (Webhook Schema Mapping, Splitting & Routing)",
+  "description": "Zero-float output-shaped webhook mapper, crosswalk validator, multi-format renderer (JSON/NDJSON/CSV/Fixed-Width/XML/Form) & MCP server.",
+  "version": "0.1.0",
+  "websiteUrl": "https://maphook.dev",
+  "repository": {
+    "url": "https://github.com/dnoe/maplint",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/dnoe/maplint:0.1.0",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

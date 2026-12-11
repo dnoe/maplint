@@ -1,0 +1,471 @@
+package spec
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/dnoe/maplint/pkg/decimal"
+	"github.com/dnoe/maplint/pkg/ir"
+)
+
+var ErrInvalidSpec = errors.New("invalid spec syntax")
+
+// NormalizeToJSON converts strict JSON, JSONC (// and # comments + trailing commas),
+// or a clean indentation-based YAML document into canonical ordered JSON bytes without float64.
+func NormalizeToJSON(raw []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("%w: empty spec", ErrInvalidSpec)
+	}
+	// Strip UTF-8 BOM if present.
+	trimmed = bytes.TrimPrefix(trimmed, []byte{0xEF, 0xBB, 0xBF})
+	trimmed = bytes.TrimSpace(trimmed)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("%w: empty spec", ErrInvalidSpec)
+	}
+
+	// Fast path: strict JSON.
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		if val, err := ir.DecodeJSON(trimmed); err == nil {
+			return ir.EncodeJSON(val, false)
+		}
+	}
+
+	// Try JSONC (strip comments & trailing commas) if first non-comment char is '{' or '['.
+	stripped := stripJSONCCommentsAndTrailingCommas(trimmed)
+	strippedTrimmed := bytes.TrimSpace(stripped)
+	if len(strippedTrimmed) > 0 && (strippedTrimmed[0] == '{' || strippedTrimmed[0] == '[') {
+		val, err := ir.DecodeJSON(strippedTrimmed)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
+		}
+		return ir.EncodeJSON(val, false)
+	}
+
+	// Otherwise parse zero-float YAML subset into ir.Value and serialize to canonical JSON.
+	val, err := parseYAMLSubset(string(trimmed))
+	if err != nil {
+		return nil, err
+	}
+	return ir.EncodeJSON(val, false)
+}
+
+func stripJSONCCommentsAndTrailingCommas(src []byte) []byte {
+	var out bytes.Buffer
+	inStr := false
+	esc := false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if inStr {
+			out.WriteByte(c)
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			out.WriteByte(c)
+			continue
+		}
+		if c == '#' {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			if i < len(src) {
+				out.WriteByte('\n')
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(src) {
+			if src[i+1] == '/' {
+				i += 2
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				if i < len(src) {
+					out.WriteByte('\n')
+				}
+				continue
+			}
+			if src[i+1] == '*' {
+				i += 2
+				for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+					i++
+				}
+				i++
+				continue
+			}
+		}
+		out.WriteByte(c)
+	}
+
+	// Second pass: drop trailing commas immediately preceding '}' or ']'.
+	intermediate := out.Bytes()
+	var clean bytes.Buffer
+	inStr = false
+	esc = false
+	for i := 0; i < len(intermediate); i++ {
+		c := intermediate[i]
+		if inStr {
+			clean.WriteByte(c)
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			clean.WriteByte(c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(intermediate) && (intermediate[j] == ' ' || intermediate[j] == '\t' || intermediate[j] == '\r' || intermediate[j] == '\n') {
+				j++
+			}
+			if j < len(intermediate) && (intermediate[j] == '}' || intermediate[j] == ']') {
+				continue
+			}
+		}
+		clean.WriteByte(c)
+	}
+	return clean.Bytes()
+}
+
+type yamlLine struct {
+	lineNo int
+	indent int
+	text   string
+}
+
+func parseYAMLSubset(src string) (ir.Value, error) {
+	rawLines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
+	lines := make([]yamlLine, 0, len(rawLines))
+	for idx, raw := range rawLines {
+		cleaned := stripYAMLInlineComment(raw)
+		trimmed := strings.TrimSpace(cleaned)
+		if trimmed == "" || trimmed == "---" || trimmed == "..." {
+			continue
+		}
+		indent := 0
+		for i := 0; i < len(cleaned); i++ {
+			if cleaned[i] == ' ' {
+				indent++
+			} else if cleaned[i] == '\t' {
+				return ir.Value{}, fmt.Errorf("%w: tab indentation not allowed in YAML at line %d", ErrInvalidSpec, idx+1)
+			} else {
+				break
+			}
+		}
+		lines = append(lines, yamlLine{
+			lineNo: idx + 1,
+			indent: indent,
+			text:   trimmed,
+		})
+	}
+	if len(lines) == 0 {
+		return ir.Value{}, fmt.Errorf("%w: empty YAML document", ErrInvalidSpec)
+	}
+	val, next, err := parseYAMLBlock(lines, 0, lines[0].indent, 0)
+	if err != nil {
+		return ir.Value{}, err
+	}
+	if next != len(lines) {
+		return ir.Value{}, fmt.Errorf("%w: unexpected YAML content at line %d", ErrInvalidSpec, lines[next].lineNo)
+	}
+	return val, nil
+}
+
+func stripYAMLInlineComment(line string) string {
+	inSingle := false
+	inDouble := false
+	esc := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inDouble {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if c == '"' {
+			inDouble = true
+			continue
+		}
+		if c == '\'' {
+			inSingle = true
+			continue
+		}
+		if c == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			return strings.TrimRight(line[:i], " \t")
+		}
+	}
+	return strings.TrimRight(line, " \t")
+}
+
+func parseYAMLBlock(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Value, int, error) {
+	if depth > ir.MaxDepth {
+		return ir.Value{}, pos, ir.ErrMaxDepth
+	}
+	if pos >= len(lines) {
+		return ir.Null(), pos, nil
+	}
+	if strings.HasPrefix(lines[pos].text, "- ") || lines[pos].text == "-" {
+		return parseYAMLSeq(lines, pos, baseIndent, depth)
+	}
+	return parseYAMLMap(lines, pos, baseIndent, depth)
+}
+
+func parseYAMLSeq(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Value, int, error) {
+	items := make([]ir.Value, 0)
+	for pos < len(lines) && lines[pos].indent == baseIndent {
+		txt := lines[pos].text
+		if txt != "-" && !strings.HasPrefix(txt, "- ") {
+			break
+		}
+		lineNo := lines[pos].lineNo
+		rest := ""
+		if len(txt) > 2 {
+			rest = strings.TrimSpace(txt[2:])
+		}
+		pos++
+		if rest == "" {
+			if pos >= len(lines) || lines[pos].indent <= baseIndent {
+				items = append(items, ir.Null())
+				continue
+			}
+			elem, nextPos, err := parseYAMLBlock(lines, pos, lines[pos].indent, depth+1)
+			if err != nil {
+				return ir.Value{}, pos, err
+			}
+			items = append(items, elem)
+			pos = nextPos
+			continue
+		}
+		// Inline JSON object/array or inline map item `- key: val`
+		if strings.HasPrefix(rest, "{") || strings.HasPrefix(rest, "[") {
+			elem, err := ir.DecodeJSON(stripJSONCCommentsAndTrailingCommas([]byte(rest)))
+			if err != nil {
+				return ir.Value{}, pos, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, err)
+			}
+			items = append(items, elem)
+			continue
+		}
+		if k, vPart, hasKV := splitYAMLKeyVal(rest); hasKV {
+			itemIndent := baseIndent + 2
+			fields := make([]ir.Field, 0, 4)
+			var firstVal ir.Value
+			var err error
+			if vPart == "" {
+				if pos < len(lines) && lines[pos].indent > baseIndent {
+					itemIndent = lines[pos].indent
+					// Determine if child lines belong to key k or sibling keys of this object:
+					// If child indent > baseIndent+2, parse child block for k.
+					if lines[pos].indent > baseIndent+2 || strings.HasPrefix(lines[pos].text, "-") {
+						firstVal, pos, err = parseYAMLBlock(lines, pos, lines[pos].indent, depth+1)
+						if err != nil {
+							return ir.Value{}, pos, err
+						}
+					} else {
+						firstVal = ir.Null()
+					}
+				} else {
+					firstVal = ir.Null()
+				}
+			} else {
+				firstVal, err = parseYAMLScalarOrInline(vPart, lineNo)
+				if err != nil {
+					return ir.Value{}, pos, err
+				}
+			}
+			fields = append(fields, ir.Field{Key: k, Val: firstVal})
+			if pos < len(lines) && lines[pos].indent > baseIndent {
+				sibIndent := lines[pos].indent
+				if sibIndent >= itemIndent && !strings.HasPrefix(lines[pos].text, "-") {
+					moreObj, nextPos, err := parseYAMLMap(lines, pos, sibIndent, depth+1)
+					if err != nil {
+						return ir.Value{}, pos, err
+					}
+					fields = append(fields, moreObj.Fields...)
+					pos = nextPos
+				}
+			}
+			items = append(items, ir.Object(fields))
+			continue
+		}
+		val, err := parseYAMLScalarOrInline(rest, lineNo)
+		if err != nil {
+			return ir.Value{}, pos, err
+		}
+		items = append(items, val)
+	}
+	return ir.Array(items), pos, nil
+}
+
+func parseYAMLMap(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Value, int, error) {
+	fields := make([]ir.Field, 0)
+	index := make(map[string]int)
+	for pos < len(lines) && lines[pos].indent == baseIndent {
+		txt := lines[pos].text
+		if txt == "-" || strings.HasPrefix(txt, "- ") {
+			break
+		}
+		lineNo := lines[pos].lineNo
+		key, vPart, ok := splitYAMLKeyVal(txt)
+		if !ok {
+			return ir.Value{}, pos, fmt.Errorf("%w: expected key: value at line %d", ErrInvalidSpec, lineNo)
+		}
+		pos++
+		var val ir.Value
+		var err error
+		if vPart == "" {
+			if pos < len(lines) && lines[pos].indent > baseIndent {
+				val, pos, err = parseYAMLBlock(lines, pos, lines[pos].indent, depth+1)
+				if err != nil {
+					return ir.Value{}, pos, err
+				}
+			} else {
+				val = ir.Null()
+			}
+		} else {
+			val, err = parseYAMLScalarOrInline(vPart, lineNo)
+			if err != nil {
+				return ir.Value{}, pos, err
+			}
+		}
+		if existing, dup := index[key]; dup {
+			fields[existing] = ir.Field{Key: key, Val: val}
+		} else {
+			index[key] = len(fields)
+			fields = append(fields, ir.Field{Key: key, Val: val})
+		}
+	}
+	return ir.Object(fields), pos, nil
+}
+
+func splitYAMLKeyVal(s string) (string, string, bool) {
+	inSingle := false
+	inDouble := false
+	esc := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inDouble {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if c == '"' {
+			inDouble = true
+			continue
+		}
+		if c == '\'' {
+			inSingle = true
+			continue
+		}
+		if c == ':' && (i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t') {
+			rawKey := strings.TrimSpace(s[:i])
+			key, err := unquoteYAMLKey(rawKey)
+			if err != nil || key == "" {
+				return "", "", false
+			}
+			val := strings.TrimSpace(s[i+1:])
+			return key, val, true
+		}
+	}
+	return "", "", false
+}
+
+func unquoteYAMLKey(k string) (string, error) {
+	if len(k) >= 2 && k[0] == '"' && k[len(k)-1] == '"' {
+		return strconv.Unquote(k)
+	}
+	if len(k) >= 2 && k[0] == '\'' && k[len(k)-1] == '\'' {
+		return strings.ReplaceAll(k[1:len(k)-1], "''", "'"), nil
+	}
+	return k, nil
+}
+
+func parseYAMLScalarOrInline(raw string, lineNo int) (ir.Value, error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+		val, err := ir.DecodeJSON(stripJSONCCommentsAndTrailingCommas([]byte(s)))
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, err)
+		}
+		return val, nil
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		uq, err := strconv.Unquote(s)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: invalid double-quoted string at line %d: %v", ErrInvalidSpec, lineNo, err)
+		}
+		return ir.String(uq), nil
+	}
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		return ir.String(strings.ReplaceAll(s[1:len(s)-1], "''", "'")), nil
+	}
+	switch s {
+	case "null", "~":
+		return ir.Null(), nil
+	case "true":
+		return ir.Bool(true), nil
+	case "false":
+		return ir.Bool(false), nil
+	}
+	// Preserve leading-zero codes like 0850 or 0012 as strings if they have leading zero before non-dot digit;
+	// standard JSON decimal numbers become exact KindNumber.
+	if isJSONNumberLiteral(s) && decimal.ValidateSyntax(s) == nil {
+		return ir.Number(s)
+	}
+	return ir.String(s), nil
+}
+
+func isJSONNumberLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		i++
+		if i >= len(s) {
+			return false
+		}
+	}
+	if s[i] == '0' && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {
+		return false // Leading zero like "0850" -> keep as string in YAML!
+	}
+	return s[i] >= '0' && s[i] <= '9'
+}

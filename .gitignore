@@ -1,0 +1,4 @@
+/maplint
+*.test
+*.out
+.DS_Store

@@ -1,0 +1,308 @@
+package jsonpath
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/dnoe/maplint/pkg/ir"
+)
+
+const (
+	MaxExprLen  = 512
+	MaxSegments = 16
+)
+
+var (
+	ErrInvalidPath = errors.New("invalid jsonpath expression")
+	ErrNotFound    = errors.New("jsonpath value not found")
+)
+
+type StepKind uint8
+
+const (
+	StepField StepKind = iota
+	StepIndex
+	StepWildcard
+)
+
+type Step struct {
+	Kind  StepKind
+	Field string
+	Index int
+}
+
+// CompiledPath represents a parsed JSONPath rooted at "$" (current context) or "$<var>" (e.g. "$root", "$item", "$headers", "$index").
+type CompiledPath struct {
+	Raw      string
+	RootName string // "" for "$", or "root", "item", "headers", etc.
+	Steps    []Step
+}
+
+// Scope supplies bound root variables during evaluation.
+type Scope struct {
+	Current ir.Value            // "$"
+	Root    ir.Value            // "$root"
+	Headers ir.Value            // "$headers" (KindObject with lowercase keys)
+	Vars    map[string]ir.Value // e.g., "item", "item_index", "split_index"
+}
+
+func Compile(expr string) (CompiledPath, error) {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" || len(trimmed) > MaxExprLen {
+		return CompiledPath{}, fmt.Errorf("%w: empty or exceeds %d chars", ErrInvalidPath, MaxExprLen)
+	}
+	if trimmed[0] != '$' {
+		return CompiledPath{}, fmt.Errorf("%w: must start with '$': %q", ErrInvalidPath, trimmed)
+	}
+	rest := trimmed[1:]
+	rootName := ""
+	if len(rest) > 0 && rest[0] != '.' && rest[0] != '[' {
+		end := 0
+		for end < len(rest) && isIdentChar(rest[end], end == 0) {
+			end++
+		}
+		if end == 0 {
+			return CompiledPath{}, fmt.Errorf("%w: unexpected character after '$' in %q", ErrInvalidPath, trimmed)
+		}
+		rootName = rest[:end]
+		rest = rest[end:]
+	}
+	steps, err := parseSteps(rest)
+	if err != nil {
+		return CompiledPath{}, fmt.Errorf("%w: %v in %q", ErrInvalidPath, err, trimmed)
+	}
+	return CompiledPath{
+		Raw:      trimmed,
+		RootName: rootName,
+		Steps:    steps,
+	}, nil
+}
+
+func (p CompiledPath) HasWildcard() bool {
+	for _, st := range p.Steps {
+		if st.Kind == StepWildcard {
+			return true
+		}
+	}
+	return false
+}
+
+// EvalSingle resolves a single ir.Value. If the path contains a wildcard [*], it returns a KindArray of all matched items.
+func (p CompiledPath) EvalSingle(sc Scope) (ir.Value, bool) {
+	base, ok := resolveRoot(p.RootName, sc)
+	if !ok {
+		return ir.Value{}, false
+	}
+	if len(p.Steps) == 0 {
+		return base, true
+	}
+	if !p.HasWildcard() {
+		cur := base
+		for i, st := range p.Steps {
+			switch st.Kind {
+			case StepField:
+				var found bool
+				if p.RootName == "headers" && i == 0 {
+					cur, found = cur.GetCaseInsensitive(st.Field)
+				} else {
+					cur, found = cur.Get(st.Field)
+				}
+				if !found {
+					return ir.Value{}, false
+				}
+			case StepIndex:
+				if cur.Kind != ir.KindArray || st.Index < 0 || st.Index >= len(cur.Arr) {
+					return ir.Value{}, false
+				}
+				cur = cur.Arr[st.Index]
+			}
+		}
+		return cur, true
+	}
+	matches := p.EvalAll(sc)
+	return ir.Array(matches), len(matches) > 0
+}
+
+// EvalAll returns all values matched by p (expanding [*] wildcards in order; if no wildcard and target is an array, returns its elements when unpackArray is true).
+func (p CompiledPath) EvalAll(sc Scope) []ir.Value {
+	base, ok := resolveRoot(p.RootName, sc)
+	if !ok {
+		return nil
+	}
+	out := make([]ir.Value, 0, 4)
+	evalWildcardSteps(base, p.Steps, p.RootName == "headers", 0, &out)
+	return out
+}
+
+// EvalSequence evaluates a collection expression for `split` or `$map`:
+// - If p contains `[*]`, returns all expanded wildcard matches.
+// - Otherwise if p resolves to a KindArray, returns its slice elements.
+// - Otherwise if p resolves to a non-null single value, wraps it as a 1-element slice.
+func (p CompiledPath) EvalSequence(sc Scope) []ir.Value {
+	if p.HasWildcard() {
+		return p.EvalAll(sc)
+	}
+	val, ok := p.EvalSingle(sc)
+	if !ok || val.Kind == ir.KindNull {
+		return nil
+	}
+	if val.Kind == ir.KindArray {
+		return val.Arr
+	}
+	return []ir.Value{val}
+}
+
+func resolveRoot(name string, sc Scope) (ir.Value, bool) {
+	switch name {
+	case "":
+		return sc.Current, true
+	case "root":
+		if sc.Root.Kind == ir.KindNull && len(sc.Root.Fields) == 0 && sc.Current.Kind != ir.KindNull {
+			return sc.Current, true
+		}
+		return sc.Root, true
+	case "headers":
+		return sc.Headers, true
+	default:
+		if sc.Vars != nil {
+			v, ok := sc.Vars[name]
+			return v, ok
+		}
+		return ir.Value{}, false
+	}
+}
+
+func evalWildcardSteps(cur ir.Value, steps []Step, ciFirst bool, stepIdx int, out *[]ir.Value) {
+	if stepIdx >= len(steps) {
+		*out = append(*out, cur)
+		return
+	}
+	st := steps[stepIdx]
+	switch st.Kind {
+	case StepField:
+		var next ir.Value
+		var ok bool
+		if ciFirst && stepIdx == 0 {
+			next, ok = cur.GetCaseInsensitive(st.Field)
+		} else {
+			next, ok = cur.Get(st.Field)
+		}
+		if ok {
+			evalWildcardSteps(next, steps, ciFirst, stepIdx+1, out)
+		}
+	case StepIndex:
+		if cur.Kind == ir.KindArray && st.Index >= 0 && st.Index < len(cur.Arr) {
+			evalWildcardSteps(cur.Arr[st.Index], steps, ciFirst, stepIdx+1, out)
+		}
+	case StepWildcard:
+		if cur.Kind == ir.KindArray {
+			for _, elem := range cur.Arr {
+				evalWildcardSteps(elem, steps, ciFirst, stepIdx+1, out)
+			}
+		}
+	}
+}
+
+func parseSteps(s string) ([]Step, error) {
+	if s == "" {
+		return nil, nil
+	}
+	steps := make([]Step, 0, 4)
+	i := 0
+	for i < len(s) {
+		if len(steps) >= MaxSegments {
+			return nil, fmt.Errorf("exceeds %d segments", MaxSegments)
+		}
+		switch s[i] {
+		case '.':
+			i++
+			if i >= len(s) {
+				return nil, errors.New("trailing dot")
+			}
+			start := i
+			for i < len(s) && s[i] != '.' && s[i] != '[' {
+				if !isFieldChar(s[i]) {
+					return nil, fmt.Errorf("invalid field character %q", s[i])
+				}
+				i++
+			}
+			if i == start {
+				return nil, errors.New("empty field segment")
+			}
+			steps = append(steps, Step{Kind: StepField, Field: s[start:i]})
+		case '[':
+			i++
+			if i >= len(s) {
+				return nil, errors.New("unclosed '['")
+			}
+			if s[i] == '*' {
+				i++
+				if i >= len(s) || s[i] != ']' {
+					return nil, errors.New("expected ']' after '*'")
+				}
+				i++
+				steps = append(steps, Step{Kind: StepWildcard})
+			} else if s[i] == '\'' || s[i] == '"' {
+				quote := s[i]
+				i++
+				var b strings.Builder
+				closed := false
+				for i < len(s) {
+					ch := s[i]
+					i++
+					if ch == '\\' && i < len(s) {
+						b.WriteByte(s[i])
+						i++
+						continue
+					}
+					if ch == quote {
+						closed = true
+						break
+					}
+					b.WriteByte(ch)
+				}
+				if !closed || i >= len(s) || s[i] != ']' {
+					return nil, errors.New("malformed bracketed field name")
+				}
+				i++
+				if b.Len() == 0 {
+					return nil, errors.New("empty bracketed field name")
+				}
+				steps = append(steps, Step{Kind: StepField, Field: b.String()})
+			} else {
+				start := i
+				for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+					i++
+				}
+				if i == start || i >= len(s) || s[i] != ']' {
+					return nil, errors.New("expected non-negative integer or '*' inside '[...]'")
+				}
+				idx, err := strconv.Atoi(s[start:i])
+				if err != nil || idx < 0 {
+					return nil, errors.New("invalid array index")
+				}
+				i++
+				steps = append(steps, Step{Kind: StepIndex, Index: idx})
+			}
+		default:
+			return nil, fmt.Errorf("expected '.' or '[' at %q", s[i:])
+		}
+	}
+	return steps, nil
+}
+
+func isIdentChar(c byte, first bool) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+		return true
+	}
+	return !first && c >= '0' && c <= '9'
+}
+
+func isFieldChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') ||
+		c == '_' || c == '-' || c == '@' || c == '#'
+}

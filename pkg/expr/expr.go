@@ -1,0 +1,1094 @@
+package expr
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/dnoe/maplint/pkg/decimal"
+	"github.com/dnoe/maplint/pkg/dict"
+	"github.com/dnoe/maplint/pkg/ir"
+	"github.com/dnoe/maplint/pkg/jsonpath"
+)
+
+const (
+	MaxExprLen      = 1024
+	MaxCallDepth    = 12
+	MaxOutputStrLen = 256 * 1024
+	MaxPadWidth     = 4096
+)
+
+var (
+	ErrInvalidExpr = errors.New("invalid mapping expression")
+	ErrEval        = errors.New("expression evaluation error")
+)
+
+// EvalContext supplies scope variables, crosswalk dictionaries, and deterministic clock override.
+type EvalContext struct {
+	Scope jsonpath.Scope
+	Dicts dict.Catalog
+	Now   func() time.Time
+}
+
+// CompiledString represents either a literal string, a single whole-value "${expr}" preserving exact IR type,
+// or a multi-segment interpolated string.
+type CompiledString struct {
+	raw        string
+	singleExpr astNode
+	segments   []segment
+}
+
+type segment struct {
+	literal string
+	expr    astNode
+}
+
+type astNode interface {
+	eval(ctx EvalContext) (ir.Value, error)
+}
+
+type literalNode struct {
+	val ir.Value
+}
+
+func (n literalNode) eval(_ EvalContext) (ir.Value, error) {
+	return n.val, nil
+}
+
+type pathNode struct {
+	path jsonpath.CompiledPath
+}
+
+func (n pathNode) eval(ctx EvalContext) (ir.Value, error) {
+	v, ok := n.path.EvalSingle(ctx.Scope)
+	if !ok {
+		return ir.Null(), nil
+	}
+	return v, nil
+}
+
+type memberNode struct {
+	target astNode
+	field  string
+}
+
+func (n memberNode) eval(ctx EvalContext) (ir.Value, error) {
+	base, err := n.target.eval(ctx)
+	if err != nil {
+		return ir.Value{}, err
+	}
+	if base.Kind == ir.KindNull {
+		return ir.Null(), nil
+	}
+	v, ok := base.Get(n.field)
+	if !ok {
+		return ir.Null(), nil
+	}
+	return v, nil
+}
+
+type callNode struct {
+	name string
+	args []astNode
+}
+
+// CompileString compiles a string field/template expression containing 0 or more "${...}" blocks.
+func CompileString(raw string) (CompiledString, error) {
+	if !strings.Contains(raw, "${") {
+		return CompiledString{raw: raw}, nil
+	}
+	segs, wholeOnly, err := splitInterpolations(raw)
+	if err != nil {
+		return CompiledString{}, err
+	}
+	if wholeOnly && len(segs) == 1 && segs[0].expr != nil {
+		return CompiledString{raw: raw, singleExpr: segs[0].expr}, nil
+	}
+	return CompiledString{raw: raw, segments: segs}, nil
+}
+
+func (cs CompiledString) Eval(ctx EvalContext) (ir.Value, error) {
+	if cs.singleExpr != nil {
+		return cs.singleExpr.eval(ctx)
+	}
+	if len(cs.segments) == 0 {
+		return ir.String(cs.raw), nil
+	}
+	var b strings.Builder
+	for _, seg := range cs.segments {
+		if seg.expr == nil {
+			b.WriteString(seg.literal)
+		} else {
+			v, err := seg.expr.eval(ctx)
+			if err != nil {
+				return ir.Value{}, err
+			}
+			s, err := v.ScalarString()
+			if err != nil {
+				return ir.Value{}, err
+			}
+			b.WriteString(s)
+		}
+		if b.Len() > MaxOutputStrLen {
+			return ir.Value{}, fmt.Errorf("%w: interpolated string exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+	}
+	return ir.String(b.String()), nil
+}
+
+func (cs CompiledString) EvalString(ctx EvalContext) (string, error) {
+	v, err := cs.Eval(ctx)
+	if err != nil {
+		return "", err
+	}
+	return v.ScalarString()
+}
+
+func splitInterpolations(raw string) ([]segment, bool, error) {
+	var segs []segment
+	i := 0
+	for i < len(raw) {
+		idx := strings.Index(raw[i:], "${")
+		if idx < 0 {
+			segs = append(segs, segment{literal: raw[i:]})
+			break
+		}
+		if idx > 0 {
+			segs = append(segs, segment{literal: raw[i : i+idx]})
+		}
+		exprStart := i + idx + 2
+		exprEnd, err := findClosingBrace(raw, exprStart)
+		if err != nil {
+			return nil, false, err
+		}
+		inner := strings.TrimSpace(raw[exprStart:exprEnd])
+		if inner == "" || len(inner) > MaxExprLen {
+			return nil, false, fmt.Errorf("%w: empty or overly long '${...}' expression", ErrInvalidExpr)
+		}
+		node, err := parseExpr(inner)
+		if err != nil {
+			return nil, false, err
+		}
+		segs = append(segs, segment{expr: node})
+		i = exprEnd + 1
+	}
+	wholeOnly := len(segs) == 1 && segs[0].expr != nil && strings.HasPrefix(raw, "${") && strings.HasSuffix(raw, "}")
+	return segs, wholeOnly, nil
+}
+
+func findClosingBrace(s string, start int) (int, error) {
+	depth := 1
+	inSingle := false
+	inDouble := false
+	esc := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inSingle {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i, nil
+			}
+		}
+	}
+	return -1, fmt.Errorf("%w: unclosed '${' in %q", ErrInvalidExpr, s)
+}
+
+type parser struct {
+	src string
+	pos int
+}
+
+func parseExpr(src string) (astNode, error) {
+	p := &parser{src: src}
+	n, err := p.parseValue(0)
+	if err != nil {
+		return nil, err
+	}
+	p.skipWS()
+	if p.pos != len(p.src) {
+		return nil, fmt.Errorf("%w: unexpected trailing tokens %q in %q", ErrInvalidExpr, p.src[p.pos:], src)
+	}
+	return n, nil
+}
+
+func (p *parser) skipWS() {
+	for p.pos < len(p.src) {
+		c := p.src[p.pos]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			p.pos++
+		} else {
+			break
+		}
+	}
+}
+
+func (p *parser) parseValue(depth int) (astNode, error) {
+	if depth > MaxCallDepth {
+		return nil, fmt.Errorf("%w: expression nesting exceeds %d", ErrInvalidExpr, MaxCallDepth)
+	}
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return nil, fmt.Errorf("%w: unexpected end of expression", ErrInvalidExpr)
+	}
+	var node astNode
+	var err error
+	c := p.src[p.pos]
+	switch {
+	case c == '$':
+		node, err = p.parsePath()
+	case c == '\'' || c == '"':
+		node, err = p.parseStringLiteral()
+	case (c >= '0' && c <= '9') || (c == '-' && p.pos+1 < len(p.src) && p.src[p.pos+1] >= '0' && p.src[p.pos+1] <= '9'):
+		node, err = p.parseNumberLiteral()
+	case isIdentStart(c):
+		node, err = p.parseIdentOrCall(depth)
+	default:
+		return nil, fmt.Errorf("%w: unexpected token starting at %q", ErrInvalidExpr, p.src[p.pos:])
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Postfix `.field` projection (e.g., `lookup('partners', $.sender_isa_id).erp_id`)
+	for {
+		p.skipWS()
+		if p.pos < len(p.src) && p.src[p.pos] == '.' {
+			p.pos++
+			start := p.pos
+			for p.pos < len(p.src) && (isIdentContinue(p.src[p.pos]) || p.src[p.pos] == '-') {
+				p.pos++
+			}
+			if p.pos == start {
+				return nil, fmt.Errorf("%w: expected field name after '.'", ErrInvalidExpr)
+			}
+			node = memberNode{target: node, field: p.src[start:p.pos]}
+			continue
+		}
+		break
+	}
+	return node, nil
+}
+
+func (p *parser) parsePath() (astNode, error) {
+	start := p.pos
+	inBracketQuote := byte(0)
+	esc := false
+	for p.pos < len(p.src) {
+		c := p.src[p.pos]
+		if inBracketQuote != 0 {
+			p.pos++
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == inBracketQuote {
+				inBracketQuote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			inBracketQuote = c
+			p.pos++
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ')' {
+			break
+		}
+		p.pos++
+	}
+	rawPath := p.src[start:p.pos]
+	cp, err := jsonpath.Compile(rawPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidExpr, err)
+	}
+	return pathNode{path: cp}, nil
+}
+
+func (p *parser) parseStringLiteral() (astNode, error) {
+	quote := p.src[p.pos]
+	p.pos++
+	var b strings.Builder
+	for p.pos < len(p.src) {
+		c := p.src[p.pos]
+		p.pos++
+		if c == '\\' {
+			if p.pos >= len(p.src) {
+				return nil, fmt.Errorf("%w: unfinished escape in string literal", ErrInvalidExpr)
+			}
+			esc := p.src[p.pos]
+			p.pos++
+			switch esc {
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case '\\':
+				b.WriteByte('\\')
+			case '\'':
+				b.WriteByte('\'')
+			case '"':
+				b.WriteByte('"')
+			default:
+				b.WriteByte(esc)
+			}
+			continue
+		}
+		if c == quote {
+			return literalNode{val: ir.String(b.String())}, nil
+		}
+		b.WriteByte(c)
+	}
+	return nil, fmt.Errorf("%w: unclosed string literal", ErrInvalidExpr)
+}
+
+func (p *parser) parseNumberLiteral() (astNode, error) {
+	start := p.pos
+	if p.src[p.pos] == '-' {
+		p.pos++
+	}
+	for p.pos < len(p.src) {
+		c := p.src[p.pos]
+		if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
+			// Stop on trailing '-'/'+' if not immediately after e/E
+			if (c == '+' || c == '-') && p.pos > start && p.src[p.pos-1] != 'e' && p.src[p.pos-1] != 'E' {
+				break
+			}
+			p.pos++
+		} else {
+			break
+		}
+	}
+	// Do not swallow trailing '.' if followed by identifier
+	raw := p.src[start:p.pos]
+	numVal, err := ir.Number(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid numeric literal %q: %v", ErrInvalidExpr, raw, err)
+	}
+	return literalNode{val: numVal}, nil
+}
+
+func (p *parser) parseIdentOrCall(depth int) (astNode, error) {
+	start := p.pos
+	for p.pos < len(p.src) && isIdentContinue(p.src[p.pos]) {
+		p.pos++
+	}
+	ident := p.src[start:p.pos]
+	p.skipWS()
+	if p.pos >= len(p.src) || p.src[p.pos] != '(' {
+		switch ident {
+		case "true":
+			return literalNode{val: ir.Bool(true)}, nil
+		case "false":
+			return literalNode{val: ir.Bool(false)}, nil
+		case "null":
+			return literalNode{val: ir.Null()}, nil
+		default:
+			return nil, fmt.Errorf("%w: unknown bare identifier %q (paths must start with '$')", ErrInvalidExpr, ident)
+		}
+	}
+	p.pos++ // consume '('
+	args := make([]astNode, 0, 3)
+	p.skipWS()
+	if p.pos < len(p.src) && p.src[p.pos] == ')' {
+		p.pos++
+	} else {
+		for {
+			arg, err := p.parseValue(depth + 1)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, arg)
+			p.skipWS()
+			if p.pos >= len(p.src) {
+				return nil, fmt.Errorf("%w: unclosed '(' in call to %s", ErrInvalidExpr, ident)
+			}
+			if p.src[p.pos] == ')' {
+				p.pos++
+				break
+			}
+			if p.src[p.pos] != ',' {
+				return nil, fmt.Errorf("%w: expected ',' or ')' in call to %s", ErrInvalidExpr, ident)
+			}
+			p.pos++
+		}
+	}
+	if err := validateFunctionSignature(ident, len(args)); err != nil {
+		return nil, err
+	}
+	return callNode{name: ident, args: args}, nil
+}
+
+func isIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isIdentContinue(c byte) bool {
+	return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+type fnArity struct {
+	min int
+	max int // -1 for variadic
+}
+
+var builtinRegistry = map[string]fnArity{
+	"coalesce":        {1, 16},
+	"default":         {2, 2},
+	"if":              {3, 3},
+	"eq":              {2, 2},
+	"neq":             {2, 2},
+	"gt":              {2, 2},
+	"gte":             {2, 2},
+	"lt":              {2, 2},
+	"lte":             {2, 2},
+	"not":             {1, 1},
+	"exists":          {1, 1},
+	"is_empty":        {1, 1},
+	"concat":          {1, 16},
+	"upper":           {1, 1},
+	"lower":           {1, 1},
+	"trim":            {1, 1},
+	"pad_left":        {3, 3},
+	"pad_right":       {3, 3},
+	"substr":          {2, 3},
+	"replace":         {3, 3},
+	"split_part":      {3, 3},
+	"len":             {1, 1},
+	"str":             {1, 1},
+	"int":             {1, 1},
+	"dec_add":         {2, 2},
+	"dec_sub":         {2, 2},
+	"dec_mul":         {2, 2},
+	"dec_div":         {3, 4},
+	"dec_round":       {2, 3},
+	"dec_fmt":         {2, 3},
+	"dec_to_cents":    {1, 2},
+	"cents_to_dec":    {1, 1},
+	"to_minor":        {2, 3},
+	"from_minor":      {2, 2},
+	"dec_abs":         {1, 1},
+	"date_fmt":        {3, 3},
+	"now_fmt":         {1, 1},
+	"sha256_hex":      {1, 1},
+	"hmac_sha256_hex": {2, 2},
+	"base64_enc":      {1, 1},
+	"lookup":          {2, 3},
+	"lookup_or":       {3, 4},
+	"lookup_pass":     {2, 2},
+}
+
+func validateFunctionSignature(name string, argc int) error {
+	spec, ok := builtinRegistry[name]
+	if !ok {
+		return fmt.Errorf("%w: unknown function %q", ErrInvalidExpr, name)
+	}
+	if argc < spec.min || (spec.max >= 0 && argc > spec.max) {
+		return fmt.Errorf("%w: function %s expects %d..%d args (got %d)", ErrInvalidExpr, name, spec.min, spec.max, argc)
+	}
+	return nil
+}
+
+func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
+	// Lazy-evaluated control-flow builtins first
+	switch c.name {
+	case "coalesce", "default":
+		for i, a := range c.args {
+			v, err := a.eval(ctx)
+			if err != nil {
+				return ir.Value{}, err
+			}
+			if i == len(c.args)-1 {
+				return v, nil
+			}
+			if v.Kind != ir.KindNull && !(v.Kind == ir.KindString && v.Str == "") {
+				return v, nil
+			}
+		}
+		return ir.Null(), nil
+	case "if":
+		cond, err := c.args[0].eval(ctx)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		if isTruthy(cond) {
+			return c.args[1].eval(ctx)
+		}
+		return c.args[2].eval(ctx)
+	case "exists":
+		if pn, ok := c.args[0].(pathNode); ok {
+			_, found := pn.path.EvalSingle(ctx.Scope)
+			return ir.Bool(found), nil
+		}
+		v, err := c.args[0].eval(ctx)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.Bool(v.Kind != ir.KindNull), nil
+	}
+
+	vals := make([]ir.Value, len(c.args))
+	for i, a := range c.args {
+		v, err := a.eval(ctx)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		vals[i] = v
+	}
+
+	switch c.name {
+	case "eq":
+		return ir.Bool(ir.Equal(vals[0], vals[1])), nil
+	case "neq":
+		return ir.Bool(!ir.Equal(vals[0], vals[1])), nil
+	case "gt", "gte", "lt", "lte":
+		r0, err0 := decimal.Parse(vals[0].ToScalarAny())
+		r1, err1 := decimal.Parse(vals[1].ToScalarAny())
+		if err0 != nil || err1 != nil {
+			return ir.Bool(false), nil
+		}
+		cmp := r0.Cmp(r1)
+		switch c.name {
+		case "gt":
+			return ir.Bool(cmp > 0), nil
+		case "gte":
+			return ir.Bool(cmp >= 0), nil
+		case "lt":
+			return ir.Bool(cmp < 0), nil
+		default:
+			return ir.Bool(cmp <= 0), nil
+		}
+	case "not":
+		return ir.Bool(!isTruthy(vals[0])), nil
+	case "is_empty":
+		return ir.Bool(isEmpty(vals[0])), nil
+	case "concat":
+		var b strings.Builder
+		for _, v := range vals {
+			s, err := v.ScalarString()
+			if err != nil {
+				return ir.Value{}, err
+			}
+			b.WriteString(s)
+			if b.Len() > MaxOutputStrLen {
+				return ir.Value{}, fmt.Errorf("%w: concat result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+			}
+		}
+		return ir.String(b.String()), nil
+	case "upper":
+		s, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.String(strings.ToUpper(s)), nil
+	case "lower":
+		s, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.String(strings.ToLower(s)), nil
+	case "trim":
+		s, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.String(strings.TrimSpace(s)), nil
+	case "pad_left", "pad_right":
+		s, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		width, err := toBoundedInt(vals[1], 0, MaxPadWidth)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: pad width: %v", ErrEval, err)
+		}
+		padCh, err := vals[2].ScalarString()
+		if err != nil || padCh == "" {
+			return ir.Value{}, fmt.Errorf("%w: pad character must be non-empty", ErrEval)
+		}
+		padRune, _ := utf8.DecodeRuneInString(padCh)
+		runeLen := utf8.RuneCountInString(s)
+		if runeLen >= width {
+			return ir.String(s), nil
+		}
+		padStr := strings.Repeat(string(padRune), width-runeLen)
+		if c.name == "pad_left" {
+			return ir.String(padStr + s), nil
+		}
+		return ir.String(s + padStr), nil
+	case "substr":
+		s, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		runes := []rune(s)
+		start, err := toBoundedInt(vals[1], 0, MaxOutputStrLen)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		if start >= len(runes) {
+			return ir.String(""), nil
+		}
+		if len(vals) == 2 {
+			return ir.String(string(runes[start:])), nil
+		}
+		length, err := toBoundedInt(vals[2], 0, MaxOutputStrLen)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		end := start + length
+		if end > len(runes) {
+			end = len(runes)
+		}
+		return ir.String(string(runes[start:end])), nil
+	case "replace":
+		s, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		oldS, err := vals[1].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		newS, err := vals[2].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		res := strings.ReplaceAll(s, oldS, newS)
+		if len(res) > MaxOutputStrLen {
+			return ir.Value{}, fmt.Errorf("%w: replace result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+		return ir.String(res), nil
+	case "split_part":
+		s, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		sep, err := vals[1].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		idx, err := toBoundedInt(vals[2], 0, 10000)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		parts := strings.Split(s, sep)
+		if idx < 0 || idx >= len(parts) {
+			return ir.String(""), nil
+		}
+		return ir.String(parts[idx]), nil
+	case "len":
+		switch vals[0].Kind {
+		case ir.KindNull:
+			return ir.MustInt64(0), nil
+		case ir.KindArray:
+			return ir.MustInt64(int64(len(vals[0].Arr))), nil
+		case ir.KindObject:
+			return ir.MustInt64(int64(len(vals[0].Fields))), nil
+		case ir.KindString:
+			return ir.MustInt64(int64(utf8.RuneCountInString(vals[0].Str))), nil
+		default:
+			s, _ := vals[0].ScalarString()
+			return ir.MustInt64(int64(len(s))), nil
+		}
+	case "str":
+		s, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.String(s), nil
+	case "int":
+		r, err := decimal.Parse(vals[0].ToScalarAny())
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: int(): %v", ErrEval, err)
+		}
+		bi, err := decimal.RoundToInt(r, decimal.RoundTrunc)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.Value{Kind: ir.KindNumber, Num: json.Number(bi.String())}, nil
+	case "dec_add", "dec_sub", "dec_mul":
+		a, err := decimal.Parse(vals[0].ToScalarAny())
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: %s arg1: %v", ErrEval, c.name, err)
+		}
+		b, err := decimal.Parse(vals[1].ToScalarAny())
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: %s arg2: %v", ErrEval, c.name, err)
+		}
+		var res *big.Rat
+		switch c.name {
+		case "dec_add":
+			res = decimal.Add(a, b)
+		case "dec_sub":
+			res = decimal.Sub(a, b)
+		default:
+			res = decimal.Mul(a, b)
+		}
+		num, err := decimal.FormatNormalized(res, 12)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.Value{Kind: ir.KindNumber, Num: num}, nil
+	case "dec_div":
+		a, err := decimal.Parse(vals[0].ToScalarAny())
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: dec_div arg1: %v", ErrEval, err)
+		}
+		b, err := decimal.Parse(vals[1].ToScalarAny())
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: dec_div arg2: %v", ErrEval, err)
+		}
+		scale, err := toBoundedInt(vals[2], 0, decimal.MaxScale)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: dec_div scale: %v", ErrEval, err)
+		}
+		mode := decimal.RoundHalfUp
+		if len(vals) == 4 {
+			mode, _ = vals[3].ScalarString()
+		}
+		quo, err := decimal.Div(a, b)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: %v", ErrEval, err)
+		}
+		rounded, err := decimal.Round(quo, scale, mode)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: %v", ErrEval, err)
+		}
+		num, err := decimal.FormatNormalized(rounded, scale)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.Value{Kind: ir.KindNumber, Num: num}, nil
+	case "dec_round":
+		a, err := decimal.Parse(vals[0].ToScalarAny())
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: dec_round: %v", ErrEval, err)
+		}
+		scale, err := toBoundedInt(vals[1], 0, decimal.MaxScale)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: dec_round scale: %v", ErrEval, err)
+		}
+		mode := decimal.RoundHalfUp
+		if len(vals) == 3 {
+			mode, _ = vals[2].ScalarString()
+		}
+		rounded, err := decimal.Round(a, scale, mode)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: %v", ErrEval, err)
+		}
+		num, err := decimal.FormatNormalized(rounded, scale)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.Value{Kind: ir.KindNumber, Num: num}, nil
+	case "dec_fmt":
+		a, err := decimal.Parse(vals[0].ToScalarAny())
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: dec_fmt: %v", ErrEval, err)
+		}
+		scale, err := toBoundedInt(vals[1], 0, decimal.MaxScale)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: dec_fmt scale: %v", ErrEval, err)
+		}
+		mode := decimal.RoundHalfUp
+		if len(vals) == 3 {
+			mode, _ = vals[2].ScalarString()
+		}
+		s, err := decimal.FormatFixed(a, scale, mode)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: %v", ErrEval, err)
+		}
+		return ir.String(s), nil
+	case "dec_to_cents":
+		a, err := decimal.Parse(vals[0].ToScalarAny())
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: dec_to_cents: %v", ErrEval, err)
+		}
+		mode := decimal.RoundHalfUp
+		if len(vals) == 2 {
+			mode, _ = vals[1].ScalarString()
+		}
+		cents, err := decimal.ToMinorUnits(a, 2, mode)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: dec_to_cents: %v", ErrEval, err)
+		}
+		return ir.MustInt64(cents), nil
+	case "cents_to_dec":
+		cVal, err := toInt64Exact(vals[0])
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: cents_to_dec: %v", ErrEval, err)
+		}
+		s, err := decimal.FromMinorUnits(cVal, 2)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.String(s), nil
+	case "to_minor":
+		a, err := decimal.Parse(vals[0].ToScalarAny())
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: to_minor: %v", ErrEval, err)
+		}
+		scale, err := toBoundedInt(vals[1], 0, decimal.MaxScale)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: to_minor scale: %v", ErrEval, err)
+		}
+		mode := decimal.RoundHalfUp
+		if len(vals) == 3 {
+			mode, _ = vals[2].ScalarString()
+		}
+		minor, err := decimal.ToMinorUnits(a, scale, mode)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.MustInt64(minor), nil
+	case "from_minor":
+		mVal, err := toInt64Exact(vals[0])
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: from_minor: %v", ErrEval, err)
+		}
+		scale, err := toBoundedInt(vals[1], 0, decimal.MaxScale)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: from_minor scale: %v", ErrEval, err)
+		}
+		s, err := decimal.FromMinorUnits(mVal, scale)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.String(s), nil
+	case "dec_abs":
+		a, err := decimal.Parse(vals[0].ToScalarAny())
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: dec_abs: %v", ErrEval, err)
+		}
+		num, err := decimal.FormatNormalized(decimal.Abs(a), 12)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.Value{Kind: ir.KindNumber, Num: num}, nil
+	case "date_fmt":
+		rawVal, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		if strings.TrimSpace(rawVal) == "" {
+			return ir.String(""), nil
+		}
+		inSpec, _ := vals[1].ScalarString()
+		outSpec, _ := vals[2].ScalarString()
+		formatted, err := formatDate(strings.TrimSpace(rawVal), inSpec, outSpec)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: date_fmt: %v", ErrEval, err)
+		}
+		return ir.String(formatted), nil
+	case "now_fmt":
+		outSpec, _ := vals[0].ScalarString()
+		now := time.Now().UTC()
+		if ctx.Now != nil {
+			now = ctx.Now().UTC()
+		}
+		return ir.String(renderTime(now, outSpec)), nil
+	case "sha256_hex":
+		s, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		sum := sha256.Sum256([]byte(s))
+		return ir.String(hex.EncodeToString(sum[:])), nil
+	case "hmac_sha256_hex":
+		key, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		msg, err := vals[1].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		mac := hmac.New(sha256.New, []byte(key))
+		_, _ = mac.Write([]byte(msg))
+		return ir.String(hex.EncodeToString(mac.Sum(nil))), nil
+	case "base64_enc":
+		s, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
+		return ir.String(base64.StdEncoding.EncodeToString([]byte(s))), nil
+	case "lookup":
+		tbl, _ := vals[0].ScalarString()
+		key, _ := vals[1].ScalarString()
+		field := ""
+		if len(vals) == 3 {
+			field, _ = vals[2].ScalarString()
+		}
+		return ctx.Dicts.LookupStrict(tbl, key, field)
+	case "lookup_or":
+		tbl, _ := vals[0].ScalarString()
+		key, _ := vals[1].ScalarString()
+		fallback := vals[2]
+		field := ""
+		if len(vals) == 4 {
+			field, _ = vals[3].ScalarString()
+		}
+		return ctx.Dicts.LookupOr(tbl, key, fallback, field), nil
+	case "lookup_pass":
+		tbl, _ := vals[0].ScalarString()
+		key, _ := vals[1].ScalarString()
+		return ctx.Dicts.LookupPass(tbl, key), nil
+	default:
+		return ir.Value{}, fmt.Errorf("%w: unhandled function %q", ErrEval, c.name)
+	}
+}
+
+func isTruthy(v ir.Value) bool {
+	switch v.Kind {
+	case ir.KindNull:
+		return false
+	case ir.KindBool:
+		return v.Bool
+	case ir.KindString:
+		return v.Str != ""
+	case ir.KindNumber:
+		r, err := decimal.Parse(v.Num)
+		return err == nil && r.Sign() != 0
+	case ir.KindArray:
+		return len(v.Arr) > 0
+	case ir.KindObject:
+		return len(v.Fields) > 0
+	default:
+		return false
+	}
+}
+
+func isEmpty(v ir.Value) bool {
+	switch v.Kind {
+	case ir.KindNull:
+		return true
+	case ir.KindString:
+		return strings.TrimSpace(v.Str) == ""
+	case ir.KindArray:
+		return len(v.Arr) == 0
+	case ir.KindObject:
+		return len(v.Fields) == 0
+	default:
+		return false
+	}
+}
+
+func toInt64Exact(v ir.Value) (int64, error) {
+	r, err := decimal.Parse(v.ToScalarAny())
+	if err != nil {
+		return 0, err
+	}
+	if !r.IsInt() || !r.Num().IsInt64() {
+		return 0, errors.New("expected exact int64")
+	}
+	return r.Num().Int64(), nil
+}
+
+func toBoundedInt(v ir.Value, minV, maxV int) (int, error) {
+	n, err := toInt64Exact(v)
+	if err != nil {
+		return 0, err
+	}
+	if n < int64(minV) || n > int64(maxV) {
+		return 0, fmt.Errorf("value %d out of range [%d, %d]", n, minV, maxV)
+	}
+	return int(n), nil
+}
+
+func resolveDateLayout(spec string) string {
+	switch strings.ToUpper(strings.TrimSpace(spec)) {
+	case "YYYYMMDD", "BASIC_DATE":
+		return "20060102"
+	case "YYMMDD":
+		return "060102"
+	case "YYYY-MM-DD", "ISO_DATE":
+		return "2006-01-02"
+	case "MM/DD/YYYY", "US_DATE":
+		return "01/02/2006"
+	case "DD/MM/YYYY", "EU_DATE":
+		return "02/01/2006"
+	case "HHMM":
+		return "1504"
+	case "HHMMSS":
+		return "150405"
+	case "RFC3339", "ISO8601":
+		return time.RFC3339
+	default:
+		return spec
+	}
+}
+
+func formatDate(raw, inSpec, outSpec string) (string, error) {
+	var t time.Time
+	var err error
+	switch strings.ToUpper(strings.TrimSpace(inSpec)) {
+	case "UNIX", "EPOCH", "UNIX_SEC":
+		sec, parseErr := strconv.ParseInt(raw, 10, 64)
+		if parseErr != nil {
+			return "", parseErr
+		}
+		t = time.Unix(sec, 0).UTC()
+	case "UNIX_MS", "EPOCH_MS":
+		ms, parseErr := strconv.ParseInt(raw, 10, 64)
+		if parseErr != nil {
+			return "", parseErr
+		}
+		t = time.UnixMilli(ms).UTC()
+	default:
+		t, err = time.Parse(resolveDateLayout(inSpec), raw)
+		if err != nil {
+			return "", err
+		}
+		t = t.UTC()
+	}
+	return renderTime(t, outSpec), nil
+}
+
+func renderTime(t time.Time, outSpec string) string {
+	switch strings.ToUpper(strings.TrimSpace(outSpec)) {
+	case "UNIX", "EPOCH", "UNIX_SEC":
+		return strconv.FormatInt(t.Unix(), 10)
+	case "UNIX_MS", "EPOCH_MS":
+		return strconv.FormatInt(t.UnixMilli(), 10)
+	default:
+		return t.Format(resolveDateLayout(outSpec))
+	}
+}
