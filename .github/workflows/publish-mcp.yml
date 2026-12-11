@@ -3,7 +3,7 @@ name: Publish MCP Registry & GHCR Image
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
   workflow_dispatch:
 
 jobs:

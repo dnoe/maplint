@@ -1,0 +1,254 @@
+name: "MapHook Mapping & Fixture Tester (maplint)"
+author: "Dan Noé (isomerica labs)"
+description: "100% offline CI linter and golden fixture test runner for MapHook zero-float webhook mapping programs (JSON, JSONC, YAML)."
+
+branding:
+  icon: "git-branch"
+  color: "purple"
+
+inputs:
+  files:
+    description: "Newline- or space-separated file paths, directories, or glob patterns to validate or test."
+    required: true
+  command:
+    description: "Subcommand to run: 'validate' (mapping programs) or 'test' (golden fixture suites)."
+    required: false
+    default: "validate"
+  require-target-url:
+    description: "Require target_url on every output (applies when command is 'validate')."
+    required: false
+    default: "false"
+  extra-args:
+    description: "Additional CLI flags passed to maplint."
+    required: false
+    default: ""
+  version:
+    description: "Release tag to download (e.g. 'v0.1.0'), 'latest', or 'source' (build from action repo with Go)."
+    required: false
+    default: "latest"
+
+outputs:
+  checked:
+    description: "Total number of files checked."
+    value: ${{ steps.run.outputs.checked }}
+  failed:
+    description: "Number of files that failed validation or fixture tests."
+    value: ${{ steps.run.outputs.failed }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install maplint binary
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        WORK_DIR="${RUNNER_TEMP:-/tmp}/maplint-action"
+        mkdir -p "$WORK_DIR"
+        BIN="$WORK_DIR/maplint"
+
+        if [ "$INPUT_VERSION" = "source" ]; then
+          (cd "$ACTION_PATH" && go build -o "$BIN" ./cmd/maplint)
+          echo "bin=$BIN" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        case "$OS" in
+          linux|darwin) ;;
+          *) echo "::error::Unsupported OS: $OS" >&2; exit 1 ;;
+        esac
+
+        RAW_ARCH="$(uname -m)"
+        case "$RAW_ARCH" in
+          x86_64|amd64) ARCH="amd64" ;;
+          aarch64|arm64) ARCH="arm64" ;;
+          *) echo "::error::Unsupported architecture: $RAW_ARCH" >&2; exit 1 ;;
+        esac
+
+        if [ "$INPUT_VERSION" = "latest" ]; then
+          EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/dnoe/maplint/releases/latest")"
+          TAG="${EFFECTIVE_URL##*/}"
+          if [ -z "$TAG" ] || [ "$TAG" = "releases" ] || [ "$TAG" = "latest" ]; then
+            echo "::error::Could not resolve latest release tag for dnoe/maplint (got: $EFFECTIVE_URL)" >&2
+            exit 1
+          fi
+        else
+          TAG="$INPUT_VERSION"
+          [[ "$TAG" == v* ]] || TAG="v$TAG"
+        fi
+
+        VER="${TAG#v}"
+        ARCHIVE="maplint_${VER}_${OS}_${ARCH}.tar.gz"
+        BASE_URL="https://github.com/dnoe/maplint/releases/download/${TAG}"
+
+        curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "$WORK_DIR/$ARCHIVE"
+        curl -fsSL "${BASE_URL}/checksums.txt" -o "$WORK_DIR/checksums.txt"
+
+        EXPECTED="$(grep -E "[[:space:]](\./)?${ARCHIVE}$" "$WORK_DIR/checksums.txt" | awk '{print $1}' | head -n1)"
+        if [ -z "$EXPECTED" ]; then
+          echo "::error::Checksum entry for ${ARCHIVE} not found in checksums.txt" >&2
+          exit 1
+        fi
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL="$(sha256sum "$WORK_DIR/$ARCHIVE" | awk '{print $1}')"
+        else
+          ACTUAL="$(shasum -a 256 "$WORK_DIR/$ARCHIVE" | awk '{print $1}')"
+        fi
+
+        if [ "$ACTUAL" != "$EXPECTED" ]; then
+          echo "::error::SHA256 mismatch for ${ARCHIVE}: expected ${EXPECTED}, got ${ACTUAL}" >&2
+          exit 1
+        fi
+
+        tar -xzf "$WORK_DIR/$ARCHIVE" -C "$WORK_DIR" maplint
+        chmod +x "$BIN"
+        echo "bin=$BIN" >> "$GITHUB_OUTPUT"
+
+    - name: Run maplint offline
+      id: run
+      shell: bash
+      env:
+        TOOL_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_REQUIRE_TARGET_URL: ${{ inputs.require-target-url }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: |
+        python3 - <<'PY'
+        import glob
+        import json
+        import os
+        import shlex
+        import subprocess
+        import sys
+
+        tool_bin = os.environ["TOOL_BIN"]
+        raw_files = os.environ.get("INPUT_FILES", "")
+        command = os.environ.get("INPUT_COMMAND", "validate").strip().lower()
+        require_target_url = os.environ.get("INPUT_REQUIRE_TARGET_URL", "false").strip().lower() == "true"
+        extra_args_raw = os.environ.get("INPUT_EXTRA_ARGS", "").strip()
+        extra_args = shlex.split(extra_args_raw) if extra_args_raw else []
+
+        if command not in ("validate", "test"):
+            print(f"::error::Unsupported maplint command '{command}' (expected 'validate' or 'test')")
+            sys.exit(1)
+
+        def escape_annotation(msg: str) -> str:
+            return msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+        def escape_md(cell: str) -> str:
+            return cell.replace("|", "\\|").replace("\r", "").replace("\n", " ").strip()
+
+        tokens = []
+        for line in raw_files.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                tokens.extend(shlex.split(line))
+            except ValueError:
+                tokens.extend(line.split())
+
+        matched = []
+        seen = set()
+        for tok in tokens:
+            if os.path.isdir(tok):
+                for root, dirs, files in os.walk(tok):
+                    dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                    for fname in sorted(files):
+                        if fname.startswith("."):
+                            continue
+                        p = os.path.join(root, fname)
+                        if p not in seen:
+                            seen.add(p)
+                            matched.append(p)
+            elif any(ch in tok for ch in "*?["):
+                for p in sorted(glob.glob(tok, recursive=True)):
+                    if os.path.isfile(p) and p not in seen:
+                        seen.add(p)
+                        matched.append(p)
+            else:
+                if tok not in seen:
+                    seen.add(tok)
+                    matched.append(tok)
+
+        gh_output = os.environ.get("GITHUB_OUTPUT")
+        gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+
+        if not matched:
+            print("::error::No files matched input 'files'")
+            if gh_output:
+                with open(gh_output, "a", encoding="utf-8") as f:
+                    f.write("checked=0\nfailed=1\n")
+            sys.exit(1)
+
+        rows = []
+        failed = 0
+
+        for path in matched:
+            cmd = [tool_bin, command]
+            if command == "validate" and require_target_url:
+                cmd.append("--require-target-url")
+            cmd.extend(extra_args)
+            cmd.append(path)
+
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            stdout = proc.stdout.strip()
+            stderr = proc.stderr.strip()
+
+            if proc.returncode == 0:
+                if command == "validate":
+                    details = "valid"
+                    try:
+                        data = json.loads(stdout)
+                        details = (
+                            f"valid ({data.get('rules', 0)} rules, "
+                            f"{data.get('total_outputs', 0)} outputs, "
+                            f"{data.get('inline_map_tables', 0)} map tables)"
+                        )
+                    except Exception:
+                        pass
+                else:
+                    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+                    details = lines[-1] if lines else "passed"
+                print(f"PASS {path}: {details}")
+                rows.append((path, "PASS", details))
+            else:
+                failed += 1
+                err_text = stderr or stdout or f"exit code {proc.returncode}"
+                err_lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
+                for ln in err_lines[:10]:
+                    print(f"::error file={path}::{escape_annotation(ln)}")
+                summary_detail = "; ".join(err_lines[:3])
+                if len(summary_detail) > 200:
+                    summary_detail = summary_detail[:197] + "..."
+                print(f"FAIL {path}: {summary_detail}")
+                rows.append((path, "FAIL", summary_detail))
+
+        checked = len(matched)
+        if gh_output:
+            with open(gh_output, "a", encoding="utf-8") as f:
+                f.write(f"checked={checked}\n")
+                f.write(f"failed={failed}\n")
+
+        if gh_summary:
+            with open(gh_summary, "a", encoding="utf-8") as f:
+                f.write(f"### maplint (`{command}`) Offline Summary\n\n")
+                f.write("| File | Status | Details |\n")
+                f.write("| --- | --- | --- |\n")
+                for path, status, details in rows:
+                    icon = "PASS" if status == "PASS" else "FAIL"
+                    f.write(f"| `{escape_md(path)}` | {icon} | {escape_md(details)} |\n")
+                f.write(
+                    "\n_100% offline via [maplint](https://github.com/dnoe/maplint) · "
+                    "Hosted production webhook transformation API: [maphook.dev](https://maphook.dev)_\n"
+                )
+
+        if failed > 0:
+            sys.exit(1)
+        PY

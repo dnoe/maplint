@@ -1,0 +1,10 @@
+maps:
+  uom:
+    EA: EACH
+    CS: CASE
+outputs:
+  - format: json
+    template:
+      id: "PO-${$.id}"
+      uom: "${lookup_pass('uom', $.uom)}"
+      cents: "${dec_to_cents($.amount)}"

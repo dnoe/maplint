@@ -1,0 +1,26 @@
+program:
+  maps:
+    uom:
+      EA: EACH
+  outputs:
+    - format: json
+      template:
+        id: "PO-${$.id}"
+        uom: "${lookup('uom', $.uom)}"
+        cents: "${dec_to_cents($.amount)}"
+cases:
+  - name: happy_path
+    input:
+      id: "42"
+      uom: EA
+      amount: "19.99"
+    expect_json:
+      id: PO-42
+      uom: EACH
+      cents: 1999
+  - name: strict_unmapped_uom
+    input:
+      id: "43"
+      uom: PALLET
+      amount: "10.00"
+    expect_error: unmapped crosswalk key

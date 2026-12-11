@@ -1,0 +1,39 @@
+version: 2
+
+project_name: maplint
+
+before:
+  hooks:
+    - go test -race ./...
+
+builds:
+  - id: maplint
+    main: ./cmd/maplint
+    binary: maplint
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+
+archives:
+  - id: default
+    format: tar.gz
+    format_overrides:
+      - goos: windows
+        format: zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+release:
+  github:
+    owner: dnoe
+    name: maplint
