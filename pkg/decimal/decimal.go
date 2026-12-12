@@ -132,6 +132,68 @@ func ValidateSyntax(raw string) error {
 	return nil
 }
 
+// ValidateJSONNumber checks whether raw conforms strictly to RFC 8259 section 6
+// ([ minus ] int [ frac ] [ exp ]) within MaxDecimalLen and MaxDecimalExp bounds.
+func ValidateJSONNumber(raw string) error {
+	if raw == "" || len(raw) > MaxDecimalLen {
+		return fmt.Errorf("%w: empty or exceeds %d chars", ErrInvalidNumber, MaxDecimalLen)
+	}
+	i := 0
+	if raw[i] == '-' {
+		i++
+		if i >= len(raw) {
+			return fmt.Errorf("%w: sign only", ErrInvalidNumber)
+		}
+	}
+	if i >= len(raw) {
+		return fmt.Errorf("%w: missing integer digits", ErrInvalidNumber)
+	}
+	if raw[i] == '0' {
+		i++
+		if i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			return fmt.Errorf("%w: leading zero in JSON number", ErrInvalidNumber)
+		}
+	} else if raw[i] >= '1' && raw[i] <= '9' {
+		i++
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+	} else {
+		return fmt.Errorf("%w: invalid integer start %q", ErrInvalidNumber, raw[i])
+	}
+	if i < len(raw) && raw[i] == '.' {
+		i++
+		if i >= len(raw) || raw[i] < '0' || raw[i] > '9' {
+			return fmt.Errorf("%w: decimal point must be followed by digits", ErrInvalidNumber)
+		}
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(raw) && (raw[i] == 'e' || raw[i] == 'E') {
+		i++
+		expStart := i
+		if i < len(raw) && (raw[i] == '+' || raw[i] == '-') {
+			i++
+		}
+		digitStart := i
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+		if i == digitStart {
+			return fmt.Errorf("%w: missing exponent digits", ErrInvalidNumber)
+		}
+		expVal, err := strconv.Atoi(raw[expStart:i])
+		if err != nil || expVal > MaxDecimalExp || expVal < -MaxDecimalExp {
+			return fmt.Errorf("%w: exponent out of bounds [-%d, %d]", ErrInvalidNumber, MaxDecimalExp, MaxDecimalExp)
+		}
+	}
+	if i != len(raw) {
+		return fmt.Errorf("%w: unexpected trailing character %q", ErrInvalidNumber, raw[i])
+	}
+	return nil
+}
+
 func Add(a, b *big.Rat) *big.Rat {
 	return new(big.Rat).Add(a, b)
 }

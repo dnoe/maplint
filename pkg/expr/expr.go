@@ -351,21 +351,23 @@ func (p *parser) parseValue(depth int) (astNode, error) {
 	}
 
 	// Postfix `.field` projection (e.g., `lookup('partners', $.sender_isa_id).erp_id`)
-	for {
-		p.skipWS()
-		if p.pos < len(p.src) && p.src[p.pos] == '.' {
-			p.pos++
-			start := p.pos
-			for p.pos < len(p.src) && (isIdentContinue(p.src[p.pos]) || p.src[p.pos] == '-') {
+	if _, isLit := node.(literalNode); !isLit {
+		for {
+			p.skipWS()
+			if p.pos < len(p.src) && p.src[p.pos] == '.' {
 				p.pos++
+				start := p.pos
+				for p.pos < len(p.src) && (isIdentContinue(p.src[p.pos]) || p.src[p.pos] == '-') {
+					p.pos++
+				}
+				if p.pos == start {
+					return nil, fmt.Errorf("%w: expected field name after '.'", ErrInvalidExpr)
+				}
+				node = memberNode{target: node, field: p.src[start:p.pos]}
+				continue
 			}
-			if p.pos == start {
-				return nil, fmt.Errorf("%w: expected field name after '.'", ErrInvalidExpr)
-			}
-			node = memberNode{target: node, field: p.src[start:p.pos]}
-			continue
+			break
 		}
-		break
 	}
 	return node, nil
 }
@@ -449,19 +451,25 @@ func (p *parser) parseNumberLiteral() (astNode, error) {
 	if p.src[p.pos] == '-' {
 		p.pos++
 	}
-	for p.pos < len(p.src) {
-		c := p.src[p.pos]
-		if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
-			// Stop on trailing '-'/'+' if not immediately after e/E
-			if (c == '+' || c == '-') && p.pos > start && p.src[p.pos-1] != 'e' && p.src[p.pos-1] != 'E' {
-				break
-			}
+	for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+		p.pos++
+	}
+	// Only consume '.' when followed by fractional digits so trailing dots fail validation.
+	if p.pos < len(p.src) && p.src[p.pos] == '.' && p.pos+1 < len(p.src) && p.src[p.pos+1] >= '0' && p.src[p.pos+1] <= '9' {
+		p.pos++
+		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
 			p.pos++
-		} else {
-			break
 		}
 	}
-	// Do not swallow trailing '.' if followed by identifier
+	if p.pos < len(p.src) && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+		p.pos++
+		if p.pos < len(p.src) && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
+			p.pos++
+		}
+		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+			p.pos++
+		}
+	}
 	raw := p.src[start:p.pos]
 	numVal, err := ir.Number(raw)
 	if err != nil {

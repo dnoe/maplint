@@ -76,7 +76,7 @@ func Object(fields []Field) Value { return Value{Kind: KindObject, Fields: field
 
 func Number(raw string) (Value, error) {
 	trimmed := strings.TrimSpace(raw)
-	if err := decimal.ValidateSyntax(trimmed); err != nil {
+	if err := decimal.ValidateJSONNumber(trimmed); err != nil {
 		return Value{}, err
 	}
 	return Value{Kind: KindNumber, Num: json.Number(trimmed)}, nil
@@ -233,7 +233,7 @@ func decodeFromToken(dec *json.Decoder, tok json.Token, depth int) (Value, error
 	case string:
 		return String(t), nil
 	case json.Number:
-		if err := decimal.ValidateSyntax(t.String()); err != nil {
+		if err := decimal.ValidateJSONNumber(t.String()); err != nil {
 			return Value{}, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
 		}
 		return Value{Kind: KindNumber, Num: t}, nil
@@ -363,7 +363,7 @@ func writeJSON(buf jsonSink, v Value, pretty bool, indent int) error {
 		}
 	case KindNumber:
 		s := v.Num.String()
-		if err := decimal.ValidateSyntax(s); err != nil {
+		if err := decimal.ValidateJSONNumber(s); err != nil {
 			return err
 		}
 		buf.WriteString(s)

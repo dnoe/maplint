@@ -20,6 +20,10 @@ import (
 const (
 	ModePrimary = "primary"
 	ModeTee     = "tee"
+
+	MaxHeadersPerOutput            = 32
+	MaxHeaderValueLen              = 4096
+	MaxTotalHeaderBytesPerDispatch = 16384
 )
 
 var (
@@ -327,6 +331,9 @@ func compileOutput(v ir.Value, ruleID string, idx int, requireTargetURL bool) (C
 		if hv.Kind != ir.KindObject {
 			return CompiledOutput{}, fmt.Errorf("%w: output %q 'headers' must be an object", ErrInvalidProgram, id)
 		}
+		if len(hv.Fields) > MaxHeadersPerOutput {
+			return CompiledOutput{}, fmt.Errorf("%w: output %q defines %d headers (max %d)", ErrLimitExceeded, id, len(hv.Fields), MaxHeadersPerOutput)
+		}
 		for _, hf := range hv.Fields {
 			if err := validateHeaderName(hf.Key); err != nil {
 				return CompiledOutput{}, fmt.Errorf("output %q header %q: %w", id, hf.Key, err)
@@ -497,11 +504,18 @@ func (p *CompiledProgram) Evaluate(in EvalInput) (EvalResult, error) {
 				}
 				var evalHdrs map[string]string
 				if len(out.Headers) > 0 {
+					if len(out.Headers) > MaxHeadersPerOutput {
+						return EvalResult{}, fmt.Errorf("%w: output %q exceeds max %d headers", ErrLimitExceeded, out.ID, MaxHeadersPerOutput)
+					}
 					evalHdrs = make(map[string]string, len(out.Headers))
+					totalHeaderBytes := 0
 					for _, ch := range out.Headers {
 						hv, err := ch.Expr.EvalString(evalCtx)
 						if err != nil {
 							return EvalResult{}, err
+						}
+						if len(hv) > MaxHeaderValueLen {
+							return EvalResult{}, fmt.Errorf("%w: output %q header %q exceeds %d bytes", ErrLimitExceeded, out.ID, ch.Name, MaxHeaderValueLen)
 						}
 						hv = strings.Map(func(r rune) rune {
 							if r < 0x20 || r == 0x7f {
@@ -509,10 +523,15 @@ func (p *CompiledProgram) Evaluate(in EvalInput) (EvalResult, error) {
 							}
 							return r
 						}, hv)
-						if len(hv) > 4096 {
-							hv = hv[:4096]
-						}
 						if hv != "" {
+							hdrBytes := len(ch.Name) + len(hv)
+							totalHeaderBytes += hdrBytes
+							if totalHeaderBytes > MaxTotalHeaderBytesPerDispatch {
+								return EvalResult{}, fmt.Errorf("%w: output %q total headers exceed %d bytes", ErrLimitExceeded, out.ID, MaxTotalHeaderBytesPerDispatch)
+							}
+							if err := budget.AddBytes(hdrBytes); err != nil {
+								return EvalResult{}, fmt.Errorf("%w: %v", ErrLimitExceeded, err)
+							}
 							evalHdrs[ch.Name] = hv
 						}
 					}

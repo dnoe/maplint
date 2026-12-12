@@ -1,14 +1,18 @@
 package pipeline_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/dnoe/maplint/pkg/decimal"
 	"github.com/dnoe/maplint/pkg/dict"
 	"github.com/dnoe/maplint/pkg/ir"
 	"github.com/dnoe/maplint/pkg/pipeline"
@@ -438,5 +442,235 @@ func TestDoSAndInjectionHardening(t *testing.T) {
 	csvStr := strings.TrimSpace(string(csvRes.Dispatches[0].Body))
 	if !strings.HasPrefix(csvStr, "'=CMD|") || !strings.HasSuffix(csvStr, ",-19.99") {
 		t.Fatalf("unexpected csv formula escape output: %q", csvStr)
+	}
+}
+
+func TestHeaderLimitsAndHeapCap(t *testing.T) {
+	// 1. >32 headers rejected at Compile time.
+	hdrs33 := make(map[string]string, 33)
+	for i := range 33 {
+		hdrs33[fmt.Sprintf("X-Hdr-%02d", i)] = "v"
+	}
+	spec33, _ := json.Marshal(map[string]any{
+		"outputs": []map[string]any{{
+			"format":   "json",
+			"headers":  hdrs33,
+			"template": map[string]any{"ok": true},
+		}},
+	})
+	if _, err := pipeline.Compile(spec33, pipeline.DefaultLimits()); !errors.Is(err, pipeline.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded for 33 headers, got %v", err)
+	}
+
+	// 2. Exactly 32 headers compile and evaluate cleanly.
+	hdrs32 := make(map[string]string, 32)
+	for i := range 32 {
+		hdrs32[fmt.Sprintf("X-Hdr-%02d", i)] = "v"
+	}
+	spec32, _ := json.Marshal(map[string]any{
+		"outputs": []map[string]any{{
+			"format":   "json",
+			"headers":  hdrs32,
+			"template": map[string]any{"ok": true},
+		}},
+	})
+	prog32, err := pipeline.Compile(spec32, pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("expected 32 headers to compile, got %v", err)
+	}
+	if _, err := prog32.Evaluate(pipeline.EvalInput{Payload: []byte(`{}`)}); err != nil {
+		t.Fatalf("expected 32 headers to evaluate, got %v", err)
+	}
+
+	// 3. >4096B header value fails Evaluate on first dispatch in <2 MiB total allocation even with 50 split items.
+	bigValSpec := []byte(`{
+		"split": "$.items[*]",
+		"outputs": [{
+			"format": "json",
+			"headers": {"X-Huge": "${concat(pad_left('a', 4096, 'a'), 'x')}"},
+			"template": {"ok": true}
+		}]
+	}`)
+	bigValProg, err := pipeline.Compile(bigValSpec, pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile bigValSpec: %v", err)
+	}
+	splitPayload, _ := json.Marshal(map[string]any{"items": make([]int, 50)})
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = bigValProg.Evaluate(pipeline.EvalInput{Payload: splitPayload})
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, pipeline.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded for >4096B header value, got %v", err)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta >= 2<<20 {
+		t.Fatalf("expected <2 MiB allocated on oversized header fail-fast, got %d bytes", delta)
+	}
+
+	// 4. Total header bytes per dispatch >16384 fails Evaluate (5 headers * 4000B = 20000B).
+	hdrs20k := make(map[string]string, 5)
+	for i := range 5 {
+		hdrs20k[fmt.Sprintf("X-K-%d", i)] = "${pad_left('a', 4000, 'a')}"
+	}
+	spec20k, _ := json.Marshal(map[string]any{
+		"outputs": []map[string]any{{
+			"format":   "json",
+			"headers":  hdrs20k,
+			"template": map[string]any{"ok": true},
+		}},
+	})
+	prog20k, err := pipeline.Compile(spec20k, pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile spec20k: %v", err)
+	}
+	if _, err := prog20k.Evaluate(pipeline.EvalInput{Payload: []byte(`{}`)}); !errors.Is(err, pipeline.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded for >16384B total headers, got %v", err)
+	}
+
+	// 5. Header bytes charge against EvalBudget MaxTotalOutputBytes across splits.
+	limBudget := pipeline.DefaultLimits()
+	limBudget.MaxTotalOutputBytes = 4096
+	budgetSpec := []byte(`{
+		"split": "$.items[*]",
+		"outputs": [{
+			"format": "json",
+			"headers": {"X-Chunk": "${pad_left('a', 2000, 'a')}"},
+			"template": {"i": 1}
+		}]
+	}`)
+	budgetProg, err := pipeline.Compile(budgetSpec, limBudget)
+	if err != nil {
+		t.Fatalf("Compile budgetSpec: %v", err)
+	}
+	split3Payload := []byte(`{"items":[1,2,3]}`)
+	if _, err := budgetProg.Evaluate(pipeline.EvalInput{Payload: split3Payload}); !errors.Is(err, pipeline.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded when cumulative headers exceed MaxTotalOutputBytes, got %v", err)
+	}
+}
+
+func TestRFC8259NumberValidation(t *testing.T) {
+	valid := []string{"0", "-0", "42", "-19.99", "0.5", "1e5", "1E+5", "1.23e-4", "1e05"}
+	for _, s := range valid {
+		if err := decimal.ValidateJSONNumber(s); err != nil {
+			t.Errorf("expected ValidateJSONNumber(%q) valid, got %v", s, err)
+		}
+	}
+
+	invalid := []string{"", "-", "+12", ".5", "-.5", "12.", "-12.", "-0.", "12.e5", "00", "007", "-007", "01.5", "1e", "1e+", "1e-", "1e301", "1e-301", "1e5.2"}
+	for _, s := range invalid {
+		if err := decimal.ValidateJSONNumber(s); err == nil {
+			t.Errorf("expected ValidateJSONNumber(%q) to fail", s)
+		}
+	}
+
+	for _, bad := range []string{"12.", "007", "+12", ".5"} {
+		if _, err := ir.Number(bad); err == nil {
+			t.Errorf("expected ir.Number(%q) to fail", bad)
+		}
+	}
+	if _, err := ir.EncodeJSON(ir.Value{Kind: ir.KindNumber, Num: "12."}, false); err == nil {
+		t.Errorf("expected ir.EncodeJSON on malformed KindNumber to fail")
+	}
+
+	// Bad numeric expressions and trailing dot/member tricks on literals must fail compilation.
+	badExprs := []string{
+		"${12.}",
+		"${12.e5}",
+		"${007}",
+		"${+12}",
+		"${.5}",
+		"${12.foo}",
+		"${12.3.4}",
+	}
+	for _, e := range badExprs {
+		specBytes, _ := json.Marshal(map[string]any{
+			"outputs": []map[string]any{{
+				"format":   "json",
+				"template": map[string]any{"v": e},
+			}},
+		})
+		if _, err := pipeline.Compile(specBytes, pipeline.DefaultLimits()); err == nil {
+			t.Errorf("expected expression %s to fail Compile", e)
+		}
+	}
+
+	// Valid numeric expressions, postfix member on call, and decimal arithmetic builtins on human formats still work.
+	goodProg, err := pipeline.Compile([]byte(`{
+		"maps": {"m": {"k": {"f": "ok"}}},
+		"outputs": [
+			{
+				"id": "j",
+				"format": "json",
+				"template": {
+					"a": "${12}",
+					"b": "${-19.99}",
+					"c": "${1e5}",
+					"d": "${lookup('m', 'k').f}",
+					"e": "${dec_add('007', '.5')}",
+					"f": "${dec_add('+12', '1.5')}"
+				}
+			},
+			{
+				"id": "nd",
+				"format": "ndjson",
+				"rows_from": "$.rows[*]",
+				"template": {"n": "${$item.n}", "s": "${12}", "neg": "${-19.99}"}
+			}
+		]
+	}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile good numeric exprs: %v", err)
+	}
+	goodRes, err := goodProg.Evaluate(pipeline.EvalInput{Payload: []byte(`{"rows":[{"n":0.5},{"n":1.25}]}`)})
+	if err != nil {
+		t.Fatalf("Evaluate good numeric exprs: %v", err)
+	}
+	if !json.Valid(goodRes.Dispatches[0].Body) {
+		t.Fatalf("FormatJSON produced invalid JSON: %s", goodRes.Dispatches[0].Body)
+	}
+	var parsed map[string]any
+	dec := json.NewDecoder(bytes.NewReader(goodRes.Dispatches[0].Body))
+	dec.UseNumber()
+	if err := dec.Decode(&parsed); err != nil {
+		t.Fatalf("strict Decode FormatJSON failed: %v (%s)", err, goodRes.Dispatches[0].Body)
+	}
+	for _, line := range bytes.Split(bytes.TrimSpace(goodRes.Dispatches[1].Body), []byte("\n")) {
+		var row map[string]any
+		rdec := json.NewDecoder(bytes.NewReader(line))
+		rdec.UseNumber()
+		if err := rdec.Decode(&row); err != nil {
+			t.Fatalf("strict Decode FormatNDJSON line failed: %v (%s)", err, line)
+		}
+	}
+
+	// Non-RFC-8259 scalar literals in YAML specs stay strings and serialize as valid JSON strings.
+	yamlProg, err := pipeline.Compile([]byte(`
+outputs:
+  - format: json
+    template:
+      trailing_dot: 12.
+      dot_exp: 12.e5
+      leading_zero: 007
+      leading_plus: +12
+      leading_dot: .5
+      valid_neg: -19.99
+`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile YAML edge numbers: %v", err)
+	}
+	yamlRes, err := yamlProg.Evaluate(pipeline.EvalInput{Payload: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Evaluate YAML edge numbers: %v", err)
+	}
+	wantYAMLBody := `{"trailing_dot":"12.","dot_exp":"12.e5","leading_zero":"007","leading_plus":"+12","leading_dot":".5","valid_neg":-19.99}`
+	if got := string(yamlRes.Dispatches[0].Body); got != wantYAMLBody {
+		t.Fatalf("YAML edge numbers mismatch:\n got:  %s\n want: %s", got, wantYAMLBody)
+	}
+	var yamlParsed map[string]any
+	ydec := json.NewDecoder(bytes.NewReader(yamlRes.Dispatches[0].Body))
+	ydec.UseNumber()
+	if err := ydec.Decode(&yamlParsed); err != nil {
+		t.Fatalf("strict Decode YAML JSON output failed: %v", err)
 	}
 }

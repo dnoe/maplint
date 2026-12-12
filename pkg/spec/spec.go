@@ -445,27 +445,14 @@ func parseYAMLScalarOrInline(raw string, lineNo int) (ir.Value, error) {
 	case "false":
 		return ir.Bool(false), nil
 	}
-	// Preserve leading-zero codes like 0850 or 0012 as strings if they have leading zero before non-dot digit;
-	// standard JSON decimal numbers become exact KindNumber.
-	if isJSONNumberLiteral(s) && decimal.ValidateSyntax(s) == nil {
+	// Preserve non-RFC-8259 scalars like 0850, 007, 12., +12, or .5 as strings;
+	// strict RFC 8259 JSON decimal numbers become exact KindNumber.
+	if isJSONNumberLiteral(s) {
 		return ir.Number(s)
 	}
 	return ir.String(s), nil
 }
 
 func isJSONNumberLiteral(s string) bool {
-	if s == "" {
-		return false
-	}
-	i := 0
-	if s[0] == '-' {
-		i++
-		if i >= len(s) {
-			return false
-		}
-	}
-	if s[i] == '0' && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {
-		return false // Leading zero like "0850" -> keep as string in YAML!
-	}
-	return s[i] >= '0' && s[i] <= '9'
+	return decimal.ValidateJSONNumber(s) == nil
 }
