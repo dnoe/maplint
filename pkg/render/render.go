@@ -116,7 +116,10 @@ func compileTemplateNode(v ir.Value, omitNulls bool, depth, mapDepth int) (*Comp
 			return compileIfDirective(v, ifVal, omitNulls, depth, mapDepth)
 		}
 		localOmit := omitNulls
-		if omVal, hasOmit := v.Get("$omit_nulls"); hasOmit && omVal.Kind == ir.KindBool {
+		if omVal, hasOmit := v.Get("$omit_nulls"); hasOmit {
+			if omVal.Kind != ir.KindBool {
+				return nil, fmt.Errorf("%w: '$omit_nulls' must be a boolean", ErrInvalidTemplate)
+			}
 			localOmit = omVal.Bool
 		}
 		fields := make([]compiledField, 0, len(v.Fields))
@@ -140,6 +143,13 @@ func compileMapDirective(v ir.Value, mapVal ir.Value, omitNulls bool, depth, map
 	if mapDepth+1 > MaxMapNesting {
 		return nil, fmt.Errorf("%w: '$map' nesting depth exceeds max %d", ErrInvalidTemplate, MaxMapNesting)
 	}
+	for _, f := range v.Fields {
+		switch f.Key {
+		case "$map", "$as", "$filter", "$template":
+		default:
+			return nil, fmt.Errorf("%w: unknown '$map' directive key %q", ErrInvalidTemplate, f.Key)
+		}
+	}
 	if mapVal.Kind != ir.KindString {
 		return nil, fmt.Errorf("%w: '$map' must be a JSONPath string", ErrInvalidTemplate)
 	}
@@ -149,10 +159,13 @@ func compileMapDirective(v ir.Value, mapVal ir.Value, omitNulls bool, depth, map
 	}
 	asVar := "item"
 	if asVal, ok := v.Get("$as"); ok {
-		if asVal.Kind != ir.KindString || strings.TrimSpace(asVal.Str) == "" {
+		if asVal.Kind != ir.KindString {
 			return nil, fmt.Errorf("%w: '$as' must be a non-empty variable name", ErrInvalidTemplate)
 		}
 		asVar = strings.TrimSpace(asVal.Str)
+		if err := jsonpath.ValidateVarName(asVar); err != nil {
+			return nil, fmt.Errorf("%w: '$as': %v", ErrInvalidTemplate, err)
+		}
 	}
 	var filterExpr *match.CompiledExpr
 	if fVal, ok := v.Get("$filter"); ok {
@@ -181,6 +194,13 @@ func compileMapDirective(v ir.Value, mapVal ir.Value, omitNulls bool, depth, map
 }
 
 func compileIfDirective(v ir.Value, ifVal ir.Value, omitNulls bool, depth, mapDepth int) (*CompiledTemplate, error) {
+	for _, f := range v.Fields {
+		switch f.Key {
+		case "$if", "$then", "$else":
+		default:
+			return nil, fmt.Errorf("%w: unknown '$if' directive key %q", ErrInvalidTemplate, f.Key)
+		}
+	}
 	spec := &compiledIfDirective{}
 	switch ifVal.Kind {
 	case ir.KindObject:
@@ -254,7 +274,7 @@ func (ct *CompiledTemplate) Eval(ctx expr.EvalContext) (ir.Value, bool, error) {
 			if err != nil {
 				return ir.Value{}, false, err
 			}
-			matched = v.Kind == ir.KindBool && v.Bool || (v.Kind == ir.KindString && v.Str != "" && v.Str != "false") || (v.Kind == ir.KindNumber && v.Num.String() != "0")
+			matched = expr.IsTruthy(v)
 		}
 		if matched {
 			return ct.ifSpec.thenTmpl.Eval(ctx)
@@ -434,8 +454,15 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 		}
 		r.RowsFrom = &cp
 	}
-	if rvar, ok := specObj.Get("row_var"); ok && rvar.Kind == ir.KindString && strings.TrimSpace(rvar.Str) != "" {
-		r.RowVar = strings.TrimSpace(rvar.Str)
+	if rvar, ok := specObj.Get("row_var"); ok && rvar.Kind != ir.KindNull {
+		if rvar.Kind != ir.KindString {
+			return nil, fmt.Errorf("%w: 'row_var' must be a string", ErrInvalidTemplate)
+		}
+		rv := strings.TrimSpace(rvar.Str)
+		if err := jsonpath.ValidateVarName(rv); err != nil {
+			return nil, fmt.Errorf("%w: row_var: %v", ErrInvalidTemplate, err)
+		}
+		r.RowVar = rv
 	}
 	if rf, ok := specObj.Get("row_filter"); ok {
 		mf, err := match.Compile(rf)
@@ -460,6 +487,9 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := validateXMLTemplate(ct); err != nil {
+			return nil, err
+		}
 		r.Template = ct
 
 	case FormatCSV, FormatTSV:
@@ -478,7 +508,11 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 				if utf8.RuneCountInString(dv.Str) != 1 {
 					return nil, fmt.Errorf("%w: delimiter must be a single character", ErrInvalidTemplate)
 				}
-				r.Delimiter, _ = utf8.DecodeRuneInString(dv.Str)
+				delim, _ := utf8.DecodeRuneInString(dv.Str)
+				if delim == 0 || delim == '"' || delim == '\r' || delim == '\n' || delim == utf8.RuneError || !utf8.ValidRune(delim) {
+					return nil, fmt.Errorf("%w: invalid CSV delimiter %q", ErrInvalidTemplate, dv.Str)
+				}
+				r.Delimiter = delim
 			}
 		}
 		if ih, ok := specObj.Get("include_header"); ok && ih.Kind == ir.KindBool {
@@ -548,6 +582,9 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := validateXMLTemplate(ct); err != nil {
+			return nil, err
+		}
 		r.Template = ct
 
 	case FormatForm:
@@ -558,6 +595,9 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 		}
 		ct, err := CompileTemplate(tmplVal, r.OmitNulls)
 		if err != nil {
+			return nil, err
+		}
+		if err := validateXMLTemplate(ct); err != nil {
 			return nil, err
 		}
 		r.Template = ct
@@ -1184,6 +1224,50 @@ func (r *CompiledRenderer) writeXMLElement(buf *limitedBuffer, tag string, v ir.
 	buf.WriteByte('>')
 	if r.Pretty {
 		buf.WriteByte('\n')
+	}
+	return nil
+}
+
+func validateXMLTemplate(ct *CompiledTemplate) error {
+	if ct == nil {
+		return nil
+	}
+	if ct.mapSpec != nil {
+		return validateXMLTemplate(ct.mapSpec.itemTmpl)
+	}
+	if ct.ifSpec != nil {
+		if err := validateXMLTemplate(ct.ifSpec.thenTmpl); err != nil {
+			return err
+		}
+		return validateXMLTemplate(ct.ifSpec.elseTmpl)
+	}
+	switch ct.kind {
+	case ir.KindArray:
+		for _, item := range ct.arrItems {
+			if err := validateXMLTemplate(item); err != nil {
+				return err
+			}
+		}
+	case ir.KindObject:
+		for _, f := range ct.objFields {
+			if f.key != "#text" {
+				if strings.HasPrefix(f.key, "@") {
+					if len(f.key) <= 1 {
+						return validateXMLName(f.key)
+					}
+					if err := validateXMLName(f.key[1:]); err != nil {
+						return err
+					}
+				} else {
+					if err := validateXMLName(f.key); err != nil {
+						return err
+					}
+				}
+			}
+			if err := validateXMLTemplate(f.tmpl); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

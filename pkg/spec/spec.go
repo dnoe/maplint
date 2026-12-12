@@ -274,22 +274,17 @@ func parseYAMLSeq(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Valu
 			continue
 		}
 		if k, vPart, hasKV := splitYAMLKeyVal(rest); hasKV {
-			itemIndent := baseIndent + 2
+			afterDash := txt[1:]
+			leadingSpaces := len(afterDash) - len(strings.TrimLeft(afterDash, " "))
+			itemIndent := baseIndent + 1 + leadingSpaces
 			fields := make([]ir.Field, 0, 4)
 			var firstVal ir.Value
 			var err error
 			if vPart == "" {
-				if pos < len(lines) && lines[pos].indent > baseIndent {
-					itemIndent = lines[pos].indent
-					// Determine if child lines belong to key k or sibling keys of this object:
-					// If child indent > baseIndent+2, parse child block for k.
-					if lines[pos].indent > baseIndent+2 || strings.HasPrefix(lines[pos].text, "-") {
-						firstVal, pos, err = parseYAMLBlock(lines, pos, lines[pos].indent, depth+1)
-						if err != nil {
-							return ir.Value{}, pos, err
-						}
-					} else {
-						firstVal = ir.Null()
+				if pos < len(lines) && (lines[pos].indent > itemIndent || (lines[pos].indent == itemIndent && (lines[pos].text == "-" || strings.HasPrefix(lines[pos].text, "- ")))) {
+					firstVal, pos, err = parseYAMLBlock(lines, pos, lines[pos].indent, depth+1)
+					if err != nil {
+						return ir.Value{}, pos, err
 					}
 				} else {
 					firstVal = ir.Null()
@@ -301,16 +296,18 @@ func parseYAMLSeq(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Valu
 				}
 			}
 			fields = append(fields, ir.Field{Key: k, Val: firstVal})
-			if pos < len(lines) && lines[pos].indent > baseIndent {
-				sibIndent := lines[pos].indent
-				if sibIndent >= itemIndent && !strings.HasPrefix(lines[pos].text, "-") {
-					moreObj, nextPos, err := parseYAMLMap(lines, pos, sibIndent, depth+1)
-					if err != nil {
-						return ir.Value{}, pos, err
-					}
-					fields = append(fields, moreObj.Fields...)
-					pos = nextPos
+			if pos < len(lines) && lines[pos].indent == itemIndent && lines[pos].text != "-" && !strings.HasPrefix(lines[pos].text, "- ") {
+				moreObj, nextPos, err := parseYAMLMap(lines, pos, itemIndent, depth+1)
+				if err != nil {
+					return ir.Value{}, pos, err
 				}
+				for _, mf := range moreObj.Fields {
+					if mf.Key == k {
+						return ir.Value{}, pos, fmt.Errorf("%w: duplicate key %q in YAML sequence item", ErrInvalidSpec, k)
+					}
+				}
+				fields = append(fields, moreObj.Fields...)
+				pos = nextPos
 			}
 			items = append(items, ir.Object(fields))
 			continue

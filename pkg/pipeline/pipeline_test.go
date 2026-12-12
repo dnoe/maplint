@@ -674,3 +674,186 @@ outputs:
 		t.Fatalf("strict Decode YAML JSON output failed: %v", err)
 	}
 }
+
+func TestYAMLSeqExprIRAndCompileValidations(t *testing.T) {
+	// 1. YAML - when: / - $if: nested blocks followed by sibling keys (outputs:, $then:, $else:)
+	yamlNested := `
+rules:
+  - when:
+      path: $.kind
+      op: eq
+      value: order
+    outputs:
+      - format: json
+        template:
+          items: "${$.items[*].sku}"
+          has_items: "${exists($.items[*])}"
+          has_null: "${exists($.null_field)}"
+          has_empty_str: "${exists($.empty_str)}"
+          uom_pass: "${lookup_pass('uom', $.uom)}"
+          amt_num_if:
+            $if: "${$.num_zero}"
+            $then: "yes"
+            $else: "no"
+          amt_str_if:
+            $if: "${$.str_zero}"
+            $then: "yes"
+            $else: "no"
+          arr_if:
+            $if: "${$.non_empty_arr}"
+            $then: "yes"
+            $else: "no"
+          obj_if:
+            $if: "${$.non_empty_obj}"
+            $then: "yes"
+            $else: "no"
+          sum18: "${dec_add('1.000000000000000001', '2.000000000000000002')}"
+          sub18: "${dec_sub('3.000000000000000005', '1.000000000000000002')}"
+          mul18: "${dec_mul('0.000000001', '0.000000002')}"
+          abs18: "${dec_abs('-0.000000000000000007')}"
+          hdr_multi: "${$headers['x-tag']}"
+`
+	prog, err := pipeline.Compile([]byte(yamlNested), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile YAML - when: / - $if: failed: %v", err)
+	}
+	bomJSON := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{
+		"kind": "order",
+		"items": [],
+		"null_field": null,
+		"empty_str": "",
+		"uom": null,
+		"num_zero": 0.00,
+		"str_zero": "0.00",
+		"non_empty_arr": [1],
+		"non_empty_obj": {"k": "v"}
+	}`)...)
+	hdrs := http.Header{
+		"X-Tag":   []string{"alpha", "beta"},
+		"X-Alpha": []string{"first"},
+	}
+	res, err := prog.Evaluate(pipeline.EvalInput{
+		Payload: bomJSON,
+		Headers: hdrs,
+	})
+	if err != nil {
+		t.Fatalf("Evaluate failed: %v", err)
+	}
+	wantBody := `{"items":[],"has_items":false,"has_null":false,"has_empty_str":true,"uom_pass":null,"amt_num_if":"no","amt_str_if":"no","arr_if":"yes","obj_if":"yes","sum18":3.000000000000000003,"sub18":2.000000000000000003,"mul18":0.000000000000000002,"abs18":0.000000000000000007,"hdr_multi":"alpha, beta"}`
+	if got := string(res.Dispatches[0].Body); got != wantBody {
+		t.Fatalf("pipeline eval mismatch:\n got:  %s\n want: %s", got, wantBody)
+	}
+
+	// Verify YAML sequence - $if: / $then: / $else: and duplicate key rejection
+	yamlSeqIf := `
+outputs:
+  - format: json
+    template:
+      - $if:
+          path: $.ok
+          op: eq
+          value: true
+        $then: "YES"
+        $else: "NO"
+`
+	ifProg, err := pipeline.Compile([]byte(yamlSeqIf), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile yamlSeqIf: %v", err)
+	}
+	ifRes, err := ifProg.Evaluate(pipeline.EvalInput{Payload: []byte(`{"ok":true}`)})
+	if err != nil || string(ifRes.Dispatches[0].Body) != `["YES"]` {
+		t.Fatalf("yamlSeqIf eval unexpected: body=%s err=%v", ifRes.Dispatches[0].Body, err)
+	}
+
+	yamlDupKey := `
+rules:
+  - when:
+      path: $.a
+      op: eq
+      value: 1
+    when:
+      path: $.b
+      op: eq
+      value: 2
+    outputs:
+      - format: json
+        template: {"ok": true}
+`
+	if _, err := pipeline.Compile([]byte(yamlDupKey), pipeline.DefaultLimits()); err == nil {
+		t.Fatalf("expected duplicate key in YAML sequence item to fail Compile")
+	}
+
+	// 2. Deterministic sorted $headers ordering when inspected as object
+	hdrDumpProg, err := pipeline.Compile([]byte(`{"outputs":[{"format":"json","template":{"h":"${$headers}"}}]}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		hdrOut, err := hdrDumpProg.Evaluate(pipeline.EvalInput{
+			Payload: []byte(`{}`),
+			Headers: http.Header{"Z-Last": []string{"z"}, "A-First": []string{"a1", "a2"}, "M-Mid": []string{"m"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(hdrOut.Dispatches[0].Body); got != `{"h":{"a-first":"a1, a2","m-mid":"m","z-last":"z"}}` {
+			t.Fatalf("expected sorted deterministic $headers, got %s", got)
+		}
+	}
+
+	// 3. date_fmt / now_fmt reject unknown non-Go tokens like YYYY/MM/DD
+	for _, exprStr := range []string{
+		`${date_fmt('2026-12-12', 'YYYY-MM-DD', 'YYYY/MM/DD')}`,
+		`${date_fmt('2026/12/12', 'YYYY/MM/DD', 'YYYY-MM-DD')}`,
+		`${now_fmt('YYYY/MM/DD')}`,
+	} {
+		specBytes, _ := json.Marshal(map[string]any{
+			"outputs": []map[string]any{{"format": "json", "template": map[string]any{"d": exprStr}}},
+		})
+		p, err := pipeline.Compile(specBytes, pipeline.DefaultLimits())
+		if err != nil {
+			t.Fatalf("Compile %s: %v", exprStr, err)
+		}
+		if _, err := p.Evaluate(pipeline.EvalInput{Payload: []byte(`{}`)}); err == nil {
+			t.Fatalf("expected date format token error for %s", exprStr)
+		}
+	}
+
+	// 4. Compile-time validations: XML names/@attr, CSV delimiters, var names, $map/$if keys, $omit_nulls
+	invalidSpecs := []string{
+		// Bad XML tag & @attr at compile time
+		`{"outputs":[{"format":"xml","template":{"bad tag":"x"}}]}`,
+		`{"outputs":[{"format":"xml","template":{"ok":{"@bad attr":"1"}}}]}`,
+		`{"outputs":[{"format":"xml","template":{"ok":{"@":"1"}}}]}`,
+		// Bad CSV delimiters
+		`{"outputs":[{"format":"csv","delimiter":"\"","columns":[{"name":"a","expr":"1"}]}]}`,
+		`{"outputs":[{"format":"csv","delimiter":"\n","columns":[{"name":"a","expr":"1"}]}]}`,
+		`{"outputs":[{"format":"csv","delimiter":"\r","columns":[{"name":"a","expr":"1"}]}]}`,
+		// Invalid $as, row_var, split_var
+		`{"outputs":[{"format":"json","template":{"$map":"$.a[*]","$as":"root","$template":"1"}}]}`,
+		`{"outputs":[{"format":"json","template":{"$map":"$.a[*]","$as":"headers","$template":"1"}}]}`,
+		`{"outputs":[{"format":"json","template":{"$map":"$.a[*]","$as":"1bad","$template":"1"}}]}`,
+		`{"outputs":[{"format":"csv","row_var":"root","columns":[{"name":"a","expr":"1"}]}]}`,
+		`{"outputs":[{"format":"csv","row_var":"bad-var","columns":[{"name":"a","expr":"1"}]}]}`,
+		`{"split":"$.a[*]","split_var":"headers","outputs":[{"format":"json","template":{"v":1}}]}`,
+		`{"split":"$.a[*]","split_var":"9nope","outputs":[{"format":"json","template":{"v":1}}]}`,
+		// Unknown $map / $if keys and non-bool $omit_nulls
+		`{"outputs":[{"format":"json","template":{"$map":"$.a[*]","$template":"1","$bogus":true}}]}`,
+		`{"outputs":[{"format":"json","template":{"$if":"${true}","$then":"1","$bogus":true}}]}`,
+		`{"outputs":[{"format":"json","template":{"$omit_nulls":"yes","a":1}}]}`,
+	}
+	for i, raw := range invalidSpecs {
+		if _, err := pipeline.Compile([]byte(raw), pipeline.DefaultLimits()); err == nil {
+			t.Fatalf("invalid compile spec #%d unexpectedly compiled: %s", i, raw)
+		}
+	}
+
+	// Valid #text in XML compiles and renders cleanly
+	xmlOK, err := pipeline.Compile([]byte(`{"outputs":[{"format":"xml","xml_root":"Order","template":{"Line":{"@id":"1","#text":"val"}}}]}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("expected valid XML with @attr and #text to compile: %v", err)
+	}
+	if _, err := xmlOK.Evaluate(pipeline.EvalInput{Payload: []byte(`{}`)}); err != nil {
+		t.Fatalf("XML evaluate failed: %v", err)
+	}
+}

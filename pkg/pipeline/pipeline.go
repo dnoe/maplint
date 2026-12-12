@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -260,8 +261,15 @@ func compileRule(v ir.Value, idx int, requireTargetURL bool) (CompiledRule, erro
 		}
 		splitPath = &cp
 	}
-	if svv, ok := v.Get("split_var"); ok && svv.Kind == ir.KindString && strings.TrimSpace(svv.Str) != "" {
-		splitVar = strings.TrimSpace(svv.Str)
+	if svv, ok := v.Get("split_var"); ok && svv.Kind != ir.KindNull {
+		if svv.Kind != ir.KindString {
+			return CompiledRule{}, fmt.Errorf("%w: rule %q 'split_var' must be a string", ErrInvalidProgram, id)
+		}
+		sv := strings.TrimSpace(svv.Str)
+		if err := jsonpath.ValidateVarName(sv); err != nil {
+			return CompiledRule{}, fmt.Errorf("%w: rule %q split_var: %v", ErrInvalidProgram, id, err)
+		}
+		splitVar = sv
 	}
 
 	outsVal, ok := v.Get("outputs")
@@ -396,11 +404,25 @@ func (p *CompiledProgram) Evaluate(in EvalInput) (EvalResult, error) {
 	if err != nil {
 		return EvalResult{}, err
 	}
-	hdrFields := make([]ir.Field, 0, len(in.Headers))
+	hdrKeys := make([]string, 0, len(in.Headers))
 	for k, vals := range in.Headers {
 		if len(vals) > 0 {
-			hdrFields = append(hdrFields, ir.Field{Key: strings.ToLower(k), Val: ir.String(vals[0])})
+			hdrKeys = append(hdrKeys, k)
 		}
+	}
+	sort.Slice(hdrKeys, func(i, j int) bool {
+		li, lj := strings.ToLower(hdrKeys[i]), strings.ToLower(hdrKeys[j])
+		if li != lj {
+			return li < lj
+		}
+		return hdrKeys[i] < hdrKeys[j]
+	})
+	hdrFields := make([]ir.Field, 0, len(hdrKeys))
+	for _, k := range hdrKeys {
+		hdrFields = append(hdrFields, ir.Field{
+			Key: strings.ToLower(k),
+			Val: ir.String(strings.Join(in.Headers[k], ", ")),
+		})
 	}
 	hdrObj := ir.Object(hdrFields)
 

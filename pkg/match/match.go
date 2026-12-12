@@ -3,6 +3,7 @@ package match
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"regexp"
 	"strings"
 
@@ -31,9 +32,12 @@ type CompiledExpr struct {
 	path   jsonpath.CompiledPath
 	op     string
 	val    ir.Value
+	valRat *big.Rat
 	vals   []ir.Value
 	minVal ir.Value
 	maxVal ir.Value
+	minRat *big.Rat
+	maxRat *big.Rat
 	re     *regexp.Regexp
 }
 
@@ -153,10 +157,12 @@ func compileNode(v ir.Value, depth int, count *int) (*CompiledExpr, error) {
 		if !ok {
 			return nil, fmt.Errorf("%w: op %q requires numeric 'value'", ErrInvalidMatch, op)
 		}
-		if _, err := decimal.Parse(rhs.ToScalarAny()); err != nil {
+		r, err := decimal.Parse(rhs.ToScalarAny())
+		if err != nil {
 			return nil, fmt.Errorf("%w: op %q requires valid decimal 'value': %v", ErrInvalidMatch, op, err)
 		}
 		node.val = rhs
+		node.valRat = r
 		return node, nil
 	case "between":
 		minV, okMin := v.Get("min")
@@ -171,6 +177,8 @@ func compileNode(v ir.Value, depth int, count *int) (*CompiledExpr, error) {
 		}
 		node.minVal = minV
 		node.maxVal = maxV
+		node.minRat = minRat
+		node.maxRat = maxRat
 		return node, nil
 	case "in", "nin":
 		vals, ok := v.Get("values")
@@ -278,9 +286,16 @@ func (e *CompiledExpr) evalScalar(actual ir.Value, exists bool) bool {
 		return !ir.Equal(actual, e.val)
 	case "gt", "gte", "lt", "lte":
 		aRat, err1 := decimal.Parse(actual.ToScalarAny())
-		bRat, err2 := decimal.Parse(e.val.ToScalarAny())
-		if err1 != nil || err2 != nil {
+		if err1 != nil {
 			return false
+		}
+		bRat := e.valRat
+		if bRat == nil {
+			var err2 error
+			bRat, err2 = decimal.Parse(e.val.ToScalarAny())
+			if err2 != nil {
+				return false
+			}
 		}
 		cmp := aRat.Cmp(bRat)
 		switch e.op {
@@ -295,10 +310,24 @@ func (e *CompiledExpr) evalScalar(actual ir.Value, exists bool) bool {
 		}
 	case "between":
 		aRat, errA := decimal.Parse(actual.ToScalarAny())
-		minR, errMin := decimal.Parse(e.minVal.ToScalarAny())
-		maxR, errMax := decimal.Parse(e.maxVal.ToScalarAny())
-		if errA != nil || errMin != nil || errMax != nil {
+		if errA != nil {
 			return false
+		}
+		minR := e.minRat
+		if minR == nil {
+			var errMin error
+			minR, errMin = decimal.Parse(e.minVal.ToScalarAny())
+			if errMin != nil {
+				return false
+			}
+		}
+		maxR := e.maxRat
+		if maxR == nil {
+			var errMax error
+			maxR, errMax = decimal.Parse(e.maxVal.ToScalarAny())
+			if errMax != nil {
+				return false
+			}
 		}
 		return aRat.Cmp(minR) >= 0 && aRat.Cmp(maxR) <= 0
 	case "in":

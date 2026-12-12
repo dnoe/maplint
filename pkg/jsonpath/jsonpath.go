@@ -300,6 +300,23 @@ func isIdentChar(c byte, first bool) bool {
 	return !first && c >= '0' && c <= '9'
 }
 
+// ValidateVarName validates a user-defined binding variable name ($as, row_var, split_var)
+// against ^[a-zA-Z_][a-zA-Z0-9_]*$ and rejects reserved names ("root", "headers").
+func ValidateVarName(name string) error {
+	if name == "" {
+		return fmt.Errorf("%w: variable name must be non-empty", ErrInvalidPath)
+	}
+	if name == "root" || name == "headers" {
+		return fmt.Errorf("%w: variable name %q is reserved", ErrInvalidPath, name)
+	}
+	for i := 0; i < len(name); i++ {
+		if !isIdentChar(name[i], i == 0) {
+			return fmt.Errorf("%w: invalid variable name %q (must match ^[a-zA-Z_][a-zA-Z0-9_]*$)", ErrInvalidPath, name)
+		}
+	}
+	return nil
+}
+
 func isFieldChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') ||
 		(c >= 'A' && c <= 'Z') ||

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,13 +22,25 @@ type rpcRequest struct {
 type rpcResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
-	Result  any             `json:"result,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+}
+
+func newMCPResult(id json.RawMessage, res any) rpcResponse {
+	raw, _ := json.Marshal(res)
+	if len(raw) == 0 {
+		raw = []byte("null")
+	}
+	return rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  json.RawMessage(raw),
+	}
 }
 
 func serveMCP(r io.Reader, w io.Writer) error {
@@ -50,8 +63,25 @@ func serveMCP(r io.Reader, w io.Writer) error {
 			})
 			continue
 		}
-		if len(req.ID) == 0 {
-			continue // notification
+		idTrimmed := bytes.TrimSpace(req.ID)
+		if len(idTrimmed) == 0 {
+			continue // absent id = notification
+		}
+		if bytes.Equal(idTrimmed, []byte("null")) {
+			_ = enc.Encode(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: -32600, Message: "invalid request: id must not be null"},
+			})
+			continue
+		}
+		if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+			_ = enc.Encode(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32600, Message: "invalid request"},
+			})
+			continue
 		}
 		resp := handleMCPRequest(req)
 		if err := enc.Encode(resp); err != nil {
@@ -63,73 +93,63 @@ func serveMCP(r io.Reader, w io.Writer) error {
 
 func handleMCPRequest(req rpcRequest) rpcResponse {
 	switch req.Method {
+	case "ping":
+		return newMCPResult(req.ID, map[string]any{})
 	case "initialize":
-		return rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result: map[string]any{
-				"protocolVersion": "2024-11-05",
-				"capabilities": map[string]any{
-					"tools": map[string]any{},
-				},
-				"serverInfo": map[string]any{
-					"name":    "maplint",
-					"version": Version,
-				},
+		return newMCPResult(req.ID, map[string]any{
+			"protocolVersion": "2024-11-05",
+			"capabilities": map[string]any{
+				"tools": map[string]any{},
 			},
-		}
+			"serverInfo": map[string]any{
+				"name":    "maplint",
+				"version": Version,
+			},
+		})
 	case "tools/list":
-		return rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result: map[string]any{
-				"tools": []map[string]any{
-					{
-						"name":        "maplint_validate",
-						"description": "Validate a MapHook output-shaped mapping program (JSON, JSONC, or YAML) with zero-float decimal checks.",
-						"inputSchema": map[string]any{
-							"type": "object",
-							"properties": map[string]any{
-								"program": map[string]any{"type": "string", "description": "Mapping program in JSON, JSONC, or YAML"},
-							},
-							"required": []string{"program"},
+		return newMCPResult(req.ID, map[string]any{
+			"tools": []map[string]any{
+				{
+					"name":        "maplint_validate",
+					"description": "Validate a MapHook output-shaped mapping program (JSON, JSONC, or YAML) with zero-float decimal checks.",
+					"inputSchema": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"program": map[string]any{"type": "string", "description": "Mapping program in JSON, JSONC, or YAML"},
 						},
+						"required": []string{"program"},
 					},
-					{
-						"name":        "maplint_eval",
-						"description": "Evaluate a MapHook mapping program against a sample JSON webhook payload and optional shared dictionaries.",
-						"inputSchema": map[string]any{
-							"type": "object",
-							"properties": map[string]any{
-								"program":      map[string]any{"type": "string", "description": "Mapping program in JSON, JSONC, or YAML"},
-								"payload":      map[string]any{"type": "string", "description": "Sample input JSON payload"},
-								"dictionaries": map[string]any{"type": "string", "description": "Optional shared dictionaries JSON/YAML"},
-							},
-							"required": []string{"program", "payload"},
+				},
+				{
+					"name":        "maplint_eval",
+					"description": "Evaluate a MapHook mapping program against a sample JSON webhook payload and optional shared dictionaries.",
+					"inputSchema": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"program":      map[string]any{"type": "string", "description": "Mapping program in JSON, JSONC, or YAML"},
+							"payload":      map[string]any{"type": "string", "description": "Sample input JSON payload"},
+							"dictionaries": map[string]any{"type": "string", "description": "Optional shared dictionaries JSON/YAML"},
 						},
+						"required": []string{"program", "payload"},
 					},
 				},
 			},
-		}
+		})
 	case "tools/call":
 		var params struct {
-			Name      string            `json:"name"`
-			Arguments map[string]string `json:"arguments"`
+			Name      string                     `json:"name"`
+			Arguments map[string]json.RawMessage `json:"arguments"`
 		}
 		if err := json.Unmarshal(req.Params, &params); err != nil {
 			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid tool arguments"}}
 		}
 		text, isErr := dispatchMCPTool(params.Name, params.Arguments)
-		return rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result: map[string]any{
-				"isError": isErr,
-				"content": []map[string]any{
-					{"type": "text", "text": text},
-				},
+		return newMCPResult(req.ID, map[string]any{
+			"isError": isErr,
+			"content": []map[string]any{
+				{"type": "text", "text": text},
 			},
-		}
+		})
 	default:
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -139,10 +159,33 @@ func handleMCPRequest(req rpcRequest) rpcResponse {
 	}
 }
 
-func dispatchMCPTool(name string, args map[string]string) (string, bool) {
+func extractMCPArgBytes(args map[string]json.RawMessage, key string) ([]byte, bool, error) {
+	raw, ok := args[key]
+	if !ok {
+		return nil, false, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false, nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, true, err
+		}
+		return []byte(s), true, nil
+	}
+	return trimmed, true, nil
+}
+
+func dispatchMCPTool(name string, args map[string]json.RawMessage) (string, bool) {
 	switch name {
 	case "maplint_validate":
-		prog, err := pipeline.Compile([]byte(args["program"]), pipeline.DefaultLimits())
+		progBytes, _, err := extractMCPArgBytes(args, "program")
+		if err != nil {
+			return fmt.Sprintf("INVALID: decode program: %v", err), true
+		}
+		prog, err := pipeline.Compile(progBytes, pipeline.DefaultLimits())
 		if err != nil {
 			return fmt.Sprintf("INVALID: %v", err), true
 		}
@@ -155,19 +198,29 @@ func dispatchMCPTool(name string, args map[string]string) (string, bool) {
 		}, "", "  ")
 		return string(out), false
 	case "maplint_eval":
-		prog, err := pipeline.Compile([]byte(args["program"]), pipeline.DefaultLimits())
+		progBytes, _, err := extractMCPArgBytes(args, "program")
+		if err != nil {
+			return fmt.Sprintf("COMPILE_ERROR: decode program: %v", err), true
+		}
+		prog, err := pipeline.Compile(progBytes, pipeline.DefaultLimits())
 		if err != nil {
 			return fmt.Sprintf("COMPILE_ERROR: %v", err), true
 		}
 		var shared map[string]dict.Table
-		if strings.TrimSpace(args["dictionaries"]) != "" {
-			shared, err = parseSharedDictsFile([]byte(args["dictionaries"]))
+		if dictBytes, hasDicts, err := extractMCPArgBytes(args, "dictionaries"); err != nil {
+			return fmt.Sprintf("DICT_ERROR: decode dictionaries: %v", err), true
+		} else if hasDicts && len(bytes.TrimSpace(dictBytes)) > 0 {
+			shared, err = parseSharedDictsFile(dictBytes)
 			if err != nil {
 				return fmt.Sprintf("DICT_ERROR: %v", err), true
 			}
 		}
+		payloadBytes, _, err := extractMCPArgBytes(args, "payload")
+		if err != nil {
+			return fmt.Sprintf("EVAL_ERROR: decode payload: %v", err), true
+		}
 		res, err := prog.Evaluate(pipeline.EvalInput{
-			Payload:     []byte(args["payload"]),
+			Payload:     payloadBytes,
 			SharedDicts: shared,
 			IncludeBody: true,
 		})

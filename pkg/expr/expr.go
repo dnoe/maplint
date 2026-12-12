@@ -126,6 +126,9 @@ type pathNode struct {
 func (n pathNode) eval(ctx EvalContext) (ir.Value, error) {
 	v, ok := n.path.EvalSingle(ctx.Scope)
 	if !ok {
+		if n.path.HasWildcard() && v.Kind == ir.KindArray {
+			return v, nil
+		}
 		return ir.Null(), nil
 	}
 	return v, nil
@@ -624,14 +627,14 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, err
 		}
-		if isTruthy(cond) {
+		if IsTruthy(cond) {
 			return c.args[1].eval(ctx)
 		}
 		return c.args[2].eval(ctx)
 	case "exists":
 		if pn, ok := c.args[0].(pathNode); ok {
-			_, found := pn.path.EvalSingle(ctx.Scope)
-			return ir.Bool(found), nil
+			v, found := pn.path.EvalSingle(ctx.Scope)
+			return ir.Bool(found && v.Kind != ir.KindNull), nil
 		}
 		v, err := c.args[0].eval(ctx)
 		if err != nil {
@@ -672,7 +675,7 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 			return ir.Bool(cmp <= 0), nil
 		}
 	case "not":
-		return ir.Bool(!isTruthy(vals[0])), nil
+		return ir.Bool(!IsTruthy(vals[0])), nil
 	case "is_empty":
 		return ir.Bool(isEmpty(vals[0])), nil
 	case "concat":
@@ -883,7 +886,7 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err := decimal.ValidateRat(res); err != nil {
 			return ir.Value{}, err
 		}
-		num, err := decimal.FormatNormalized(res, 12)
+		num, err := decimal.FormatNormalized(res, decimal.MaxScale)
 		if err != nil {
 			return ir.Value{}, err
 		}
@@ -1019,7 +1022,7 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, fmt.Errorf("%w: dec_abs: %v", ErrEval, err)
 		}
-		num, err := decimal.FormatNormalized(decimal.Abs(a), 12)
+		num, err := decimal.FormatNormalized(decimal.Abs(a), decimal.MaxScale)
 		if err != nil {
 			return ir.Value{}, err
 		}
@@ -1029,11 +1032,17 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, err
 		}
-		if strings.TrimSpace(rawVal) == "" {
-			return ir.String(""), nil
-		}
 		inSpec, _ := vals[1].ScalarString()
 		outSpec, _ := vals[2].ScalarString()
+		if strings.TrimSpace(rawVal) == "" {
+			if err := validateDateSpec(inSpec); err != nil {
+				return ir.Value{}, fmt.Errorf("%w: date_fmt: %v", ErrEval, err)
+			}
+			if err := validateDateSpec(outSpec); err != nil {
+				return ir.Value{}, fmt.Errorf("%w: date_fmt: %v", ErrEval, err)
+			}
+			return ir.String(""), nil
+		}
 		formatted, err := formatDate(strings.TrimSpace(rawVal), inSpec, outSpec)
 		if err != nil {
 			return ir.Value{}, fmt.Errorf("%w: date_fmt: %v", ErrEval, err)
@@ -1045,7 +1054,11 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if ctx.Now != nil {
 			now = ctx.Now().UTC()
 		}
-		return ir.String(renderTime(now, outSpec)), nil
+		formatted, err := renderTime(now, outSpec)
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: now_fmt: %v", ErrEval, err)
+		}
+		return ir.String(formatted), nil
 	case "sha256_hex":
 		s, err := vals[0].ScalarString()
 		if err != nil {
@@ -1092,22 +1105,37 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		}
 		return ctx.Dicts.LookupOr(tbl, key, fallback, field), nil
 	case "lookup_pass":
+		if vals[1].Kind == ir.KindNull {
+			return ir.Null(), nil
+		}
 		tbl, _ := vals[0].ScalarString()
-		key, _ := vals[1].ScalarString()
+		key, err := vals[1].ScalarString()
+		if err != nil {
+			return ir.Value{}, err
+		}
 		return ctx.Dicts.LookupPass(tbl, key), nil
 	default:
 		return ir.Value{}, fmt.Errorf("%w: unhandled function %q", ErrEval, c.name)
 	}
 }
 
-func isTruthy(v ir.Value) bool {
+// IsTruthy evaluates truthiness consistently across expressions and $if directives.
+// Null, false, "", "false", numeric 0 / "0.00", empty arrays, and empty objects are false.
+func IsTruthy(v ir.Value) bool {
 	switch v.Kind {
 	case ir.KindNull:
 		return false
 	case ir.KindBool:
 		return v.Bool
 	case ir.KindString:
-		return v.Str != ""
+		s := strings.TrimSpace(v.Str)
+		if s == "" || strings.EqualFold(s, "false") {
+			return false
+		}
+		if r, err := decimal.Parse(s); err == nil {
+			return r.Sign() != 0
+		}
+		return true
 	case ir.KindNumber:
 		r, err := decimal.Parse(v.Num)
 		return err == nil && r.Sign() != 0
@@ -1157,27 +1185,54 @@ func toBoundedInt(v ir.Value, minV, maxV int) (int, error) {
 	return int(n), nil
 }
 
-func resolveDateLayout(spec string) string {
+var (
+	dateProbe1 = time.Date(2025, 11, 23, 19, 47, 58, 123456000, time.FixedZone("TST", 3600))
+	dateProbe2 = time.Date(2024, 3, 7, 9, 5, 4, 0, time.UTC)
+)
+
+func validateDateSpec(spec string) error {
 	switch strings.ToUpper(strings.TrimSpace(spec)) {
-	case "YYYYMMDD", "BASIC_DATE":
-		return "20060102"
-	case "YYMMDD":
-		return "060102"
-	case "YYYY-MM-DD", "ISO_DATE":
-		return "2006-01-02"
-	case "MM/DD/YYYY", "US_DATE":
-		return "01/02/2006"
-	case "DD/MM/YYYY", "EU_DATE":
-		return "02/01/2006"
-	case "HHMM":
-		return "1504"
-	case "HHMMSS":
-		return "150405"
-	case "RFC3339", "ISO8601":
-		return time.RFC3339
+	case "UNIX", "EPOCH", "UNIX_SEC", "UNIX_MS", "EPOCH_MS":
+		return nil
 	default:
-		return spec
+		_, err := resolveDateLayout(spec)
+		return err
 	}
+}
+
+func resolveDateLayout(spec string) (string, error) {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return "", errors.New("empty date format")
+	}
+	upper := strings.ToUpper(trimmed)
+	switch upper {
+	case "YYYYMMDD", "BASIC_DATE":
+		return "20060102", nil
+	case "YYMMDD":
+		return "060102", nil
+	case "YYYY-MM-DD", "ISO_DATE":
+		return "2006-01-02", nil
+	case "MM/DD/YYYY", "US_DATE":
+		return "01/02/2006", nil
+	case "DD/MM/YYYY", "EU_DATE":
+		return "02/01/2006", nil
+	case "HHMM":
+		return "1504", nil
+	case "HHMMSS":
+		return "150405", nil
+	case "RFC3339", "ISO8601":
+		return time.RFC3339, nil
+	}
+	for _, bad := range []string{"YYYY", "YY", "MM", "DD", "HH", "%Y", "%M", "%D", "%H", "%S"} {
+		if strings.Contains(upper, bad) {
+			return "", fmt.Errorf("unsupported date format token %q", spec)
+		}
+	}
+	if dateProbe1.Format(trimmed) == trimmed && dateProbe2.Format(trimmed) == trimmed {
+		return "", fmt.Errorf("invalid date format layout %q", spec)
+	}
+	return trimmed, nil
 }
 
 func formatDate(raw, inSpec, outSpec string) (string, error) {
@@ -1197,22 +1252,30 @@ func formatDate(raw, inSpec, outSpec string) (string, error) {
 		}
 		t = time.UnixMilli(ms).UTC()
 	default:
-		t, err = time.Parse(resolveDateLayout(inSpec), raw)
+		layout, lErr := resolveDateLayout(inSpec)
+		if lErr != nil {
+			return "", lErr
+		}
+		t, err = time.Parse(layout, raw)
 		if err != nil {
 			return "", err
 		}
 		t = t.UTC()
 	}
-	return renderTime(t, outSpec), nil
+	return renderTime(t, outSpec)
 }
 
-func renderTime(t time.Time, outSpec string) string {
+func renderTime(t time.Time, outSpec string) (string, error) {
 	switch strings.ToUpper(strings.TrimSpace(outSpec)) {
 	case "UNIX", "EPOCH", "UNIX_SEC":
-		return strconv.FormatInt(t.Unix(), 10)
+		return strconv.FormatInt(t.Unix(), 10), nil
 	case "UNIX_MS", "EPOCH_MS":
-		return strconv.FormatInt(t.UnixMilli(), 10)
+		return strconv.FormatInt(t.UnixMilli(), 10), nil
 	default:
-		return t.Format(resolveDateLayout(outSpec))
+		layout, err := resolveDateLayout(outSpec)
+		if err != nil {
+			return "", err
+		}
+		return t.Format(layout), nil
 	}
 }

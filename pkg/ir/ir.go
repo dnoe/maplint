@@ -8,6 +8,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/dnoe/maplint/pkg/decimal"
 )
@@ -181,11 +182,35 @@ func Equal(a, b Value) bool {
 		}
 		return true
 	case KindObject:
-		if len(a.Fields) != len(b.Fields) {
+		if len(a.Fields) == 0 && len(b.Fields) == 0 {
+			return true
+		}
+		if len(a.Fields) == len(b.Fields) {
+			sameOrder := true
+			for i := range a.Fields {
+				if a.Fields[i].Key != b.Fields[i].Key || !Equal(a.Fields[i].Val, b.Fields[i].Val) {
+					sameOrder = false
+					break
+				}
+			}
+			if sameOrder {
+				return true
+			}
+		}
+		aMap := make(map[string]Value, len(a.Fields))
+		for _, f := range a.Fields {
+			aMap[f.Key] = f.Val
+		}
+		bMap := make(map[string]Value, len(b.Fields))
+		for _, f := range b.Fields {
+			bMap[f.Key] = f.Val
+		}
+		if len(aMap) != len(bMap) {
 			return false
 		}
-		for i := range a.Fields {
-			if a.Fields[i].Key != b.Fields[i].Key || !Equal(a.Fields[i].Val, b.Fields[i].Val) {
+		for k, av := range aMap {
+			bv, ok := bMap[k]
+			if !ok || !Equal(av, bv) {
 				return false
 			}
 		}
@@ -198,6 +223,8 @@ func Equal(a, b Value) bool {
 // DecodeJSON parses a JSON document into an ordered, exact-decimal Value tree.
 func DecodeJSON(raw []byte) (Value, error) {
 	trimmed := bytes.TrimSpace(raw)
+	trimmed = bytes.TrimPrefix(trimmed, []byte{0xEF, 0xBB, 0xBF})
+	trimmed = bytes.TrimSpace(trimmed)
 	if len(trimmed) == 0 {
 		return Value{}, fmt.Errorf("%w: empty input", ErrInvalidJSON)
 	}
@@ -433,15 +460,67 @@ func writeIndent(buf jsonSink, level int) {
 	}
 }
 
+const hexDigits = "0123456789abcdef"
+
 func writeJSONString(buf jsonSink, s string) {
-	// json.Marshal on string never uses float arithmetic; DisableEscapeHTML equivalent below keeps '<', '>', '&' clean.
-	var tmp bytes.Buffer
-	enc := json.NewEncoder(&tmp)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(s)
-	b := tmp.Bytes()
-	if len(b) > 0 && b[len(b)-1] == '\n' {
-		b = b[:len(b)-1]
+	_ = buf.WriteByte('"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b >= 0x20 && b != '\\' && b != '"' {
+				i++
+				continue
+			}
+			if start < i {
+				_, _ = buf.WriteString(s[start:i])
+			}
+			switch b {
+			case '\\', '"':
+				_ = buf.WriteByte('\\')
+				_ = buf.WriteByte(b)
+			case '\b':
+				_, _ = buf.WriteString(`\b`)
+			case '\f':
+				_, _ = buf.WriteString(`\f`)
+			case '\n':
+				_, _ = buf.WriteString(`\n`)
+			case '\r':
+				_, _ = buf.WriteString(`\r`)
+			case '\t':
+				_, _ = buf.WriteString(`\t`)
+			default:
+				_, _ = buf.WriteString(`\u00`)
+				_ = buf.WriteByte(hexDigits[b>>4])
+				_ = buf.WriteByte(hexDigits[b&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				_, _ = buf.WriteString(s[start:i])
+			}
+			_, _ = buf.WriteString("\xef\xbf\xbd")
+			i += size
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				_, _ = buf.WriteString(s[start:i])
+			}
+			_, _ = buf.WriteString(`\u202`)
+			_ = buf.WriteByte(hexDigits[c&0xF])
+			i += size
+			start = i
+			continue
+		}
+		i += size
 	}
-	_, _ = buf.Write(b)
+	if start < len(s) {
+		_, _ = buf.WriteString(s[start:])
+	}
+	_ = buf.WriteByte('"')
 }

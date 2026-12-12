@@ -30,7 +30,22 @@ var (
 	ErrInvalidRounding = errors.New("invalid decimal rounding mode")
 	ErrIntegerOverflow = errors.New("integer overflow in exact decimal conversion")
 	ErrNumberTooLarge  = errors.New("decimal magnitude exceeds limit")
+
+	bigOne        = big.NewInt(1)
+	pow10Table    [MaxScale + 1]*big.Int
+	pow10RatTable [MaxScale + 1]*big.Rat
 )
+
+func init() {
+	ten := big.NewInt(10)
+	cur := big.NewInt(1)
+	for i := 0; i <= MaxScale; i++ {
+		v := new(big.Int).Set(cur)
+		pow10Table[i] = v
+		pow10RatTable[i] = new(big.Rat).SetInt(v)
+		cur.Mul(cur, ten)
+	}
+}
 
 // ValidateRat bounds exact rational numerator/denominator bit sizes to prevent exponential big.Int allocations.
 func ValidateRat(r *big.Rat) error {
@@ -245,7 +260,7 @@ func RoundToInt(r *big.Rat, mode string) (*big.Int, error) {
 	}
 	num := r.Num()
 	den := r.Denom()
-	if den.Cmp(big.NewInt(1)) == 0 {
+	if den.Cmp(bigOne) == 0 {
 		return new(big.Int).Set(num), nil
 	}
 
@@ -288,7 +303,7 @@ func RoundToInt(r *big.Rat, mode string) (*big.Int, error) {
 	}
 
 	if inc {
-		q.Add(q, big.NewInt(1))
+		q.Add(q, bigOne)
 	}
 	if sign < 0 {
 		q.Neg(q)
@@ -300,8 +315,7 @@ func pow10Int(scale int) (*big.Int, error) {
 	if scale < 0 || scale > MaxScale {
 		return nil, fmt.Errorf("%w: %d (must be 0..%d)", ErrInvalidScale, scale, MaxScale)
 	}
-	p := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
-	return p, nil
+	return pow10Table[scale], nil
 }
 
 // Round rounds r to scale decimal places and returns the rounded *big.Rat.
@@ -313,7 +327,7 @@ func Round(r *big.Rat, scale int, mode string) (*big.Rat, error) {
 	if err != nil {
 		return nil, err
 	}
-	scaled := new(big.Rat).Mul(r, new(big.Rat).SetInt(factor))
+	scaled := new(big.Rat).Mul(r, pow10RatTable[scale])
 	roundedInt, err := RoundToInt(scaled, mode)
 	if err != nil {
 		return nil, err
@@ -327,11 +341,10 @@ func FormatFixed(r *big.Rat, scale int, mode string) (string, error) {
 	if err := ValidateRat(r); err != nil {
 		return "", err
 	}
-	factor, err := pow10Int(scale)
-	if err != nil {
-		return "", err
+	if scale < 0 || scale > MaxScale {
+		return "", fmt.Errorf("%w: %d (must be 0..%d)", ErrInvalidScale, scale, MaxScale)
 	}
-	scaled := new(big.Rat).Mul(r, new(big.Rat).SetInt(factor))
+	scaled := new(big.Rat).Mul(r, pow10RatTable[scale])
 	roundedInt, err := RoundToInt(scaled, mode)
 	if err != nil {
 		return "", err
@@ -370,7 +383,7 @@ func FormatNormalized(r *big.Rat, maxScale int) (json.Number, error) {
 		return json.Number(s), nil
 	}
 	if maxScale < 0 || maxScale > MaxScale {
-		maxScale = 12
+		maxScale = MaxScale
 	}
 	s, err := FormatFixed(r, maxScale, RoundHalfUp)
 	if err != nil {
@@ -391,11 +404,10 @@ func ToMinorUnits(r *big.Rat, scale int, mode string) (int64, error) {
 	if err := ValidateRat(r); err != nil {
 		return 0, err
 	}
-	factor, err := pow10Int(scale)
-	if err != nil {
-		return 0, err
+	if scale < 0 || scale > MaxScale {
+		return 0, fmt.Errorf("%w: %d (must be 0..%d)", ErrInvalidScale, scale, MaxScale)
 	}
-	scaled := new(big.Rat).Mul(r, new(big.Rat).SetInt(factor))
+	scaled := new(big.Rat).Mul(r, pow10RatTable[scale])
 	rounded, err := RoundToInt(scaled, mode)
 	if err != nil {
 		return 0, err
