@@ -34,32 +34,32 @@ var (
 
 // Limits enforces per-plan or safety quotas when compiling and executing a mapping Program.
 type Limits struct {
-	MaxProgramBytes      int
-	MaxRules             int
-	MaxOutputsPerRoute   int
-	MaxSplitItems        int
-	MaxInlineMapEntries  int
-	MaxInlineMapBytes    int
-	RequireTargetURL     bool
+	MaxProgramBytes       int
+	MaxRules              int
+	MaxOutputsPerRoute    int
+	MaxSplitItems         int
+	MaxInlineMapEntries   int
+	MaxInlineMapBytes     int
+	RequireTargetURL      bool
 	MaxDispatchesPerEvent int
-	MaxEvalNodes         int
-	MaxTotalOutputBytes  int
-	MaxDispatchBytes     int
+	MaxEvalNodes          int
+	MaxTotalOutputBytes   int
+	MaxDispatchBytes      int
 }
 
 func DefaultLimits() Limits {
 	return Limits{
-		MaxProgramBytes:      256 * 1024,
-		MaxRules:             32,
-		MaxOutputsPerRoute:   16,
-		MaxSplitItems:        1000,
-		MaxInlineMapEntries:  5000,
-		MaxInlineMapBytes:    128 * 1024,
-		RequireTargetURL:     false,
+		MaxProgramBytes:       256 * 1024,
+		MaxRules:              32,
+		MaxOutputsPerRoute:    16,
+		MaxSplitItems:         1000,
+		MaxInlineMapEntries:   5000,
+		MaxInlineMapBytes:     128 * 1024,
+		RequireTargetURL:      false,
 		MaxDispatchesPerEvent: 1000,
-		MaxEvalNodes:         250000,
-		MaxTotalOutputBytes:  8 << 20,
-		MaxDispatchBytes:     1 << 20,
+		MaxEvalNodes:          250000,
+		MaxTotalOutputBytes:   8 << 20,
+		MaxDispatchBytes:      1 << 20,
 	}
 }
 

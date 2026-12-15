@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Run race tests and coverage
+        run: |
+          go test -count=1 -race -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out
+
+      - name: Build packages
+        run: go build ./...
+
+      - name: Fuzz smoke checks
+        run: |
+          go test -run=^$ -fuzz="^FuzzDecimalParseAndRound$" -fuzztime=2s ./pkg/decimal
+          go test -run=^$ -fuzz="^FuzzPipelineCompileAndEvaluate$" -fuzztime=2s ./pkg/pipeline
+          go test -run=^$ -fuzz="^FuzzJSONPathCompileAndEval$" -fuzztime=2s ./pkg/jsonpath
+          go test -run=^$ -fuzz="^FuzzSpecNormalizeToJSON$" -fuzztime=2s ./pkg/spec
+          go test -run=^$ -fuzz="^FuzzExprCompileAndEval$" -fuzztime=2s ./pkg/expr
