@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	MaxExprLen  = 512
-	MaxSegments = 16
+	MaxExprLen         = 512
+	MaxSegments        = 16
+	MaxWildcardMatches = 50000
 )
 
 var (
@@ -125,33 +126,55 @@ func (p CompiledPath) EvalSingle(sc Scope) (ir.Value, bool) {
 	return ir.Array(matches), len(matches) > 0
 }
 
-// EvalAll returns all values matched by p (expanding [*] wildcards in order; if no wildcard and target is an array, returns its elements when unpackArray is true).
+// EvalAll returns all values matched by p (expanding [*] wildcards in order), capped at MaxWildcardMatches.
 func (p CompiledPath) EvalAll(sc Scope) []ir.Value {
-	base, ok := resolveRoot(p.RootName, sc)
-	if !ok {
-		return nil
-	}
-	out := make([]ir.Value, 0, 4)
-	evalWildcardSteps(base, p.Steps, p.RootName == "headers", 0, &out)
+	out, _ := p.EvalAllBounded(sc, MaxWildcardMatches)
 	return out
 }
 
-// EvalSequence evaluates a collection expression for `split` or `$map`:
-// - If p contains `[*]`, returns all expanded wildcard matches.
+// EvalAllBounded returns all values matched by p, stopping once limit+1 matches are reached.
+// The boolean result is true when matches exceeded limit.
+func (p CompiledPath) EvalAllBounded(sc Scope, limit int) ([]ir.Value, bool) {
+	base, ok := resolveRoot(p.RootName, sc)
+	if !ok {
+		return nil, false
+	}
+	out := make([]ir.Value, 0, 4)
+	exceeded := evalWildcardStepsBounded(base, p.Steps, p.RootName == "headers", 0, false, limit, &out)
+	return out, exceeded
+}
+
+// EvalSequence evaluates a collection expression for `split`, `$map`, or `rows_from`:
+// - If p contains `[*]`, returns all expanded wildcard matches (unfolding a single non-null object/scalar at `[*]` for XML 1-item batch compatibility).
 // - Otherwise if p resolves to a KindArray, returns its slice elements.
 // - Otherwise if p resolves to a non-null single value, wraps it as a 1-element slice.
 func (p CompiledPath) EvalSequence(sc Scope) []ir.Value {
+	out, _ := p.EvalSequenceBounded(sc, 0)
+	return out
+}
+
+// EvalSequenceBounded evaluates a collection expression like EvalSequence, stopping early when wildcard expansion exceeds limit (if limit > 0).
+func (p CompiledPath) EvalSequenceBounded(sc Scope, limit int) ([]ir.Value, bool) {
 	if p.HasWildcard() {
-		return p.EvalAll(sc)
+		base, ok := resolveRoot(p.RootName, sc)
+		if !ok {
+			return nil, false
+		}
+		out := make([]ir.Value, 0, 4)
+		exceeded := evalWildcardStepsBounded(base, p.Steps, p.RootName == "headers", 0, true, limit, &out)
+		return out, exceeded
 	}
 	val, ok := p.EvalSingle(sc)
 	if !ok || val.Kind == ir.KindNull {
-		return nil
+		return nil, false
 	}
 	if val.Kind == ir.KindArray {
-		return val.Arr
+		if limit > 0 && len(val.Arr) > limit {
+			return val.Arr[:limit+1], true
+		}
+		return val.Arr, false
 	}
-	return []ir.Value{val}
+	return []ir.Value{val}, false
 }
 
 func resolveRoot(name string, sc Scope) (ir.Value, bool) {
@@ -174,10 +197,13 @@ func resolveRoot(name string, sc Scope) (ir.Value, bool) {
 	}
 }
 
-func evalWildcardSteps(cur ir.Value, steps []Step, ciFirst bool, stepIdx int, out *[]ir.Value) {
+func evalWildcardStepsBounded(cur ir.Value, steps []Step, ciFirst bool, stepIdx int, unfoldSingle bool, limit int, out *[]ir.Value) bool {
+	if limit > 0 && len(*out) > limit {
+		return true
+	}
 	if stepIdx >= len(steps) {
 		*out = append(*out, cur)
-		return
+		return limit > 0 && len(*out) > limit
 	}
 	st := steps[stepIdx]
 	switch st.Kind {
@@ -190,19 +216,24 @@ func evalWildcardSteps(cur ir.Value, steps []Step, ciFirst bool, stepIdx int, ou
 			next, ok = cur.Get(st.Field)
 		}
 		if ok {
-			evalWildcardSteps(next, steps, ciFirst, stepIdx+1, out)
+			return evalWildcardStepsBounded(next, steps, ciFirst, stepIdx+1, unfoldSingle, limit, out)
 		}
 	case StepIndex:
 		if cur.Kind == ir.KindArray && st.Index >= 0 && st.Index < len(cur.Arr) {
-			evalWildcardSteps(cur.Arr[st.Index], steps, ciFirst, stepIdx+1, out)
+			return evalWildcardStepsBounded(cur.Arr[st.Index], steps, ciFirst, stepIdx+1, unfoldSingle, limit, out)
 		}
 	case StepWildcard:
 		if cur.Kind == ir.KindArray {
 			for _, elem := range cur.Arr {
-				evalWildcardSteps(elem, steps, ciFirst, stepIdx+1, out)
+				if evalWildcardStepsBounded(elem, steps, ciFirst, stepIdx+1, unfoldSingle, limit, out) {
+					return true
+				}
 			}
+		} else if unfoldSingle && cur.Kind != ir.KindNull {
+			return evalWildcardStepsBounded(cur, steps, ciFirst, stepIdx+1, unfoldSingle, limit, out)
 		}
 	}
+	return false
 }
 
 func parseSteps(s string) ([]Step, error) {

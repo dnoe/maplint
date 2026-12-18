@@ -14,6 +14,7 @@ import (
 
 	"github.com/dnoe/maplint/pkg/decimal"
 	"github.com/dnoe/maplint/pkg/dict"
+	"github.com/dnoe/maplint/pkg/expr"
 	"github.com/dnoe/maplint/pkg/ir"
 	"github.com/dnoe/maplint/pkg/pipeline"
 	"github.com/dnoe/maplint/pkg/render"
@@ -855,5 +856,244 @@ rules:
 	}
 	if _, err := xmlOK.Evaluate(pipeline.EvalInput{Payload: []byte(`{}`)}); err != nil {
 		t.Fatalf("XML evaluate failed: %v", err)
+	}
+}
+
+func TestNonXMLTemplatesAllowArbitraryKeys(t *testing.T) {
+	tmplRaw := json.RawMessage(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$id": "${$.id}",
+		"0": "zero",
+		"line_items[0][price]": "${$.price}",
+		"metadata[po_number]": "${$.po}",
+		"urn:ietf:params:scim:schemas:core:2.0:User": "${$.user}",
+		"foo/bar": "slash",
+		"first name": "Jane",
+		"-neg": 1,
+		"価格": "ok"
+	}`)
+	for _, format := range []string{"json", "ndjson", "form"} {
+		specBytes, _ := json.Marshal(map[string]any{
+			"outputs": []map[string]any{{
+				"format":   format,
+				"template": tmplRaw,
+			}},
+		})
+		prog, err := pipeline.Compile(specBytes, pipeline.DefaultLimits())
+		if err != nil {
+			t.Fatalf("format %q unexpectedly failed Compile with non-XML keys: %v", format, err)
+		}
+		res, err := prog.Evaluate(pipeline.EvalInput{
+			Payload: []byte(`{"id":"id-1","price":"19.99","po":"PO-9","user":"alice"}`),
+		})
+		if err != nil {
+			t.Fatalf("format %q Evaluate failed: %v", format, err)
+		}
+		if len(res.Dispatches) != 1 || len(res.Dispatches[0].Body) == 0 {
+			t.Fatalf("format %q expected 1 non-empty dispatch, got %+v", format, res.Dispatches)
+		}
+	}
+
+	// FormatXML must still reject non-XML keys and @attr names at compile time and render time.
+	for _, badXML := range []string{
+		`{"outputs":[{"format":"xml","template":{"$schema":"x"}}]}`,
+		`{"outputs":[{"format":"xml","template":{"urn:a:b:c":"x"}}]}`,
+		`{"outputs":[{"format":"xml","template":{"item":{"@line[0]":"1"}}}]}`,
+	} {
+		if _, err := pipeline.Compile([]byte(badXML), pipeline.DefaultLimits()); err == nil {
+			t.Fatalf("expected FormatXML to reject %s", badXML)
+		}
+	}
+}
+
+func TestEvalBudgetMaterializedASTBounds(t *testing.T) {
+	// 1. 2-level nested $map (100x100) calling replace on 16 KiB string under Playground limits.
+	pgLim := pipeline.Limits{
+		MaxProgramBytes:       64 * 1024,
+		MaxRules:              16,
+		MaxOutputsPerRoute:    8,
+		MaxSplitItems:         50,
+		MaxInlineMapEntries:   500,
+		MaxInlineMapBytes:     32 * 1024,
+		RequireTargetURL:      false,
+		MaxDispatchesPerEvent: 32,
+		MaxEvalNodes:          50000,
+		MaxTotalOutputBytes:   1 << 20,
+		MaxDispatchBytes:      1 << 20,
+	}
+	spec2Lvl := []byte(`{
+		"outputs": [{
+			"format": "json",
+			"template": {
+				"$map": "$.a[*]",
+				"$template": {
+					"$map": "$root.a[*]",
+					"$template": "${replace($root.s, 'a', 'aaaaaaaaaaaaaaaa')}"
+				}
+			}
+		}]
+	}`)
+	prog2, err := pipeline.Compile(spec2Lvl, pgLim)
+	if err != nil {
+		t.Fatalf("Compile spec2Lvl: %v", err)
+	}
+	arr100 := make([]int, 100)
+	payload16K, _ := json.Marshal(map[string]any{
+		"s": strings.Repeat("a", 16384),
+		"a": arr100,
+	})
+	runtime.GC()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = prog2.Evaluate(pipeline.EvalInput{Payload: payload16K})
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, expr.ErrBudgetBytes) {
+		t.Fatalf("expected expr.ErrBudgetBytes under playground limits, got %v", err)
+	}
+	if after.HeapAlloc > before.HeapAlloc && after.HeapAlloc-before.HeapAlloc >= 10<<20 {
+		t.Fatalf("2-level nested $map heap delta too large: %d bytes", after.HeapAlloc-before.HeapAlloc)
+	}
+
+	// 2. 3-level nested $map (38x38x38) under DefaultLimits().
+	spec3Lvl := []byte(`{
+		"outputs": [{
+			"format": "json",
+			"template": {
+				"$map": "$.a[*]",
+				"$template": {
+					"$map": "$root.a[*]",
+					"$template": {
+						"$map": "$root.a[*]",
+						"$template": "${replace($root.s, 'a', 'aaaaaaaaaaaaaaaa')}"
+					}
+				}
+			}
+		}]
+	}`)
+	prog3, err := pipeline.Compile(spec3Lvl, pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile spec3Lvl: %v", err)
+	}
+	payload38, _ := json.Marshal(map[string]any{
+		"s": strings.Repeat("a", 16384),
+		"a": make([]int, 38),
+	})
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err = prog3.Evaluate(pipeline.EvalInput{Payload: payload38})
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, expr.ErrBudgetBytes) {
+		t.Fatalf("expected expr.ErrBudgetBytes under DefaultLimits, got %v", err)
+	}
+	if after.HeapAlloc > before.HeapAlloc && after.HeapAlloc-before.HeapAlloc >= 10<<20 {
+		t.Fatalf("3-level nested $map heap delta too large: %d bytes", after.HeapAlloc-before.HeapAlloc)
+	}
+
+	// 3. split_part on a 256 KiB string with empty and non-empty separators stays bounded.
+	splitProg, err := pipeline.Compile([]byte(`{
+		"outputs": [{
+			"format": "json",
+			"template": {
+				"empty_sep": "${split_part($.big, '', 5)}",
+				"comma_sep": "${split_part($.csv, ',', 2)}"
+			}
+		}]
+	}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile splitProg: %v", err)
+	}
+	big256 := strings.Repeat("x", 256*1024-6)
+	bigPayload, _ := json.Marshal(map[string]any{
+		"big": "abcdef" + big256,
+		"csv": "p0,p1,p2," + strings.Repeat("z,", 120000),
+	})
+	splitRes, err := splitProg.Evaluate(pipeline.EvalInput{Payload: bigPayload})
+	if err != nil {
+		t.Fatalf("splitProg Evaluate failed: %v", err)
+	}
+	if got := string(splitRes.Dispatches[0].Body); got != `{"empty_sep":"f","comma_sep":"p2"}` {
+		t.Fatalf("unexpected split_part result: %s", got)
+	}
+}
+
+func TestWildcardEvalSequenceUnfoldsSingleObject(t *testing.T) {
+	progMap, err := pipeline.Compile([]byte(`{
+		"outputs": [{
+			"format": "json",
+			"template": {
+				"lines": {
+					"$map": "$.invoice.line[*]",
+					"$as": "ln",
+					"$template": {"sku": "${$ln.@sku}", "qty": "${$ln.qty}"}
+				},
+				"exists_wild": "${exists($.invoice.line[*])}"
+			}
+		}]
+	}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile progMap: %v", err)
+	}
+	progSplit, err := pipeline.Compile([]byte(`{
+		"split": "$.invoice.line[*]",
+		"outputs": [{
+			"format": "json",
+			"template": {"sku": "${$.@sku}", "qty": "${$.qty}"}
+		}]
+	}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile progSplit: %v", err)
+	}
+	progRows, err := pipeline.Compile([]byte(`{
+		"outputs": [{
+			"format": "ndjson",
+			"rows_from": "$.invoice.line[*]",
+			"row_var": "ln",
+			"template": {"sku": "${$ln.@sku}", "qty": "${$ln.qty}"}
+		}]
+	}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile progRows: %v", err)
+	}
+
+	singlePayload := []byte(`{"invoice":{"line":{"@sku":"A1","qty":"2"}}}`)
+	resMapSingle, err := progMap.Evaluate(pipeline.EvalInput{Payload: singlePayload})
+	if err != nil {
+		t.Fatalf("progMap single: %v", err)
+	}
+	if got := string(resMapSingle.Dispatches[0].Body); got != `{"lines":[{"sku":"A1","qty":"2"}],"exists_wild":false}` {
+		t.Fatalf("single-object $map wildcard mismatch: %s", got)
+	}
+	resSplitSingle, err := progSplit.Evaluate(pipeline.EvalInput{Payload: singlePayload})
+	if err != nil || len(resSplitSingle.Dispatches) != 1 || string(resSplitSingle.Dispatches[0].Body) != `{"sku":"A1","qty":"2"}` {
+		t.Fatalf("single-object split wildcard mismatch: dispatches=%+v err=%v", resSplitSingle.Dispatches, err)
+	}
+	resRowsSingle, err := progRows.Evaluate(pipeline.EvalInput{Payload: singlePayload})
+	if err != nil || string(resRowsSingle.Dispatches[0].Body) != "{\"sku\":\"A1\",\"qty\":\"2\"}\n" {
+		t.Fatalf("single-object rows_from wildcard mismatch: %q err=%v", string(resRowsSingle.Dispatches[0].Body), err)
+	}
+
+	multiPayload := []byte(`{"invoice":{"line":[{"@sku":"A1","qty":"2"},{"@sku":"A2","qty":"1"}]}}`)
+	resMapMulti, err := progMap.Evaluate(pipeline.EvalInput{Payload: multiPayload})
+	if err != nil || string(resMapMulti.Dispatches[0].Body) != `{"lines":[{"sku":"A1","qty":"2"},{"sku":"A2","qty":"1"}],"exists_wild":true}` {
+		t.Fatalf("multi-item $map wildcard mismatch: %s err=%v", string(resMapMulti.Dispatches[0].Body), err)
+	}
+
+	for _, emptyPayload := range [][]byte{
+		[]byte(`{"invoice":{"line":[]}}`),
+		[]byte(`{"invoice":{"line":null}}`),
+		[]byte(`{"invoice":{}}`),
+	} {
+		resEmpty, err := progMap.Evaluate(pipeline.EvalInput{Payload: emptyPayload})
+		if err != nil || string(resEmpty.Dispatches[0].Body) != `{"lines":[],"exists_wild":false}` {
+			t.Fatalf("empty/null $map wildcard mismatch on %s: %s err=%v", emptyPayload, string(resEmpty.Dispatches[0].Body), err)
+		}
+		resSplitEmpty, err := progSplit.Evaluate(pipeline.EvalInput{Payload: emptyPayload})
+		if err != nil || len(resSplitEmpty.Dispatches) != 0 {
+			t.Fatalf("empty/null split wildcard expected 0 dispatches on %s, got %d err=%v", emptyPayload, len(resSplitEmpty.Dispatches), err)
+		}
 	}
 }

@@ -31,15 +31,88 @@ const (
 var (
 	ErrInvalidExpr = errors.New("invalid mapping expression")
 	ErrEval        = errors.New("expression evaluation error")
+	ErrBudgetBytes = errors.New("output byte budget exceeded")
 )
 
-// EvalBudget tracks cumulative execution steps, context cancellation, and rendered output bytes.
+// EvalBudget tracks cumulative execution steps, context cancellation, materialized allocations, and rendered output bytes.
 type EvalBudget struct {
 	Ctx            context.Context
 	MaxNodes       int
 	Nodes          int
 	MaxOutputBytes int
 	OutputBytes    int
+	AllocBytes     int
+	dispatchMax    int
+	dispatchAlloc  int
+}
+
+// BeginDispatch resets the per-dispatch materialized byte counter and cap.
+func (b *EvalBudget) BeginDispatch(maxBytes int) {
+	if b == nil {
+		return
+	}
+	b.dispatchMax = maxBytes
+	b.dispatchAlloc = 0
+}
+
+// EndDispatch clears the per-dispatch materialized byte cap.
+func (b *EvalBudget) EndDispatch() {
+	if b == nil {
+		return
+	}
+	b.dispatchMax = 0
+	b.dispatchAlloc = 0
+}
+
+// AllocBytesSnapshot returns cumulative materialized AST/expression bytes charged so far.
+func (b *EvalBudget) AllocBytesSnapshot() int {
+	if b == nil {
+		return 0
+	}
+	return b.AllocBytes
+}
+
+// RemainingAllocBytes returns the remaining materialized byte allowance across global and per-dispatch caps.
+func (b *EvalBudget) RemainingAllocBytes() int {
+	if b == nil {
+		return 1 << 30
+	}
+	rem := 1 << 30
+	if b.MaxOutputBytes > 0 {
+		r := b.MaxOutputBytes - b.AllocBytes
+		if r < 0 {
+			r = 0
+		}
+		if r < rem {
+			rem = r
+		}
+	}
+	if b.dispatchMax > 0 {
+		r := b.dispatchMax - b.dispatchAlloc
+		if r < 0 {
+			r = 0
+		}
+		if r < rem {
+			rem = r
+		}
+	}
+	return rem
+}
+
+// AddAllocBytes accounts for n materialized AST/string bytes and fails fast if MaxOutputBytes or dispatch cap is exceeded.
+func (b *EvalBudget) AddAllocBytes(n int) error {
+	if b == nil || n <= 0 {
+		return nil
+	}
+	b.AllocBytes += n
+	b.dispatchAlloc += n
+	if b.dispatchMax > 0 && b.dispatchAlloc > b.dispatchMax {
+		return fmt.Errorf("%w: %w (%d bytes)", ErrEval, ErrBudgetBytes, b.dispatchMax)
+	}
+	if b.MaxOutputBytes > 0 && b.AllocBytes > b.MaxOutputBytes {
+		return fmt.Errorf("%w: %w (%d bytes)", ErrEval, ErrBudgetBytes, b.MaxOutputBytes)
+	}
+	return nil
 }
 
 // Step increments the evaluation counter and enforces context deadlines and node budgets.
@@ -124,11 +197,18 @@ type pathNode struct {
 }
 
 func (n pathNode) eval(ctx EvalContext) (ir.Value, error) {
+	if err := ctx.Budget.Step(); err != nil {
+		return ir.Value{}, err
+	}
+	if n.path.HasWildcard() {
+		matches, exceeded := n.path.EvalAllBounded(ctx.Scope, jsonpath.MaxWildcardMatches)
+		if exceeded {
+			return ir.Value{}, fmt.Errorf("%w: wildcard match count exceeds %d", ErrEval, jsonpath.MaxWildcardMatches)
+		}
+		return ir.Array(matches), nil
+	}
 	v, ok := n.path.EvalSingle(ctx.Scope)
 	if !ok {
-		if n.path.HasWildcard() && v.Kind == ir.KindArray {
-			return v, nil
-		}
 		return ir.Null(), nil
 	}
 	return v, nil
@@ -194,6 +274,12 @@ func (cs CompiledString) Eval(ctx EvalContext) (ir.Value, error) {
 	var b strings.Builder
 	for _, seg := range cs.segments {
 		if seg.expr == nil {
+			if b.Len()+len(seg.literal) > MaxOutputStrLen {
+				return ir.Value{}, fmt.Errorf("%w: interpolated string exceeds %d bytes", ErrEval, MaxOutputStrLen)
+			}
+			if err := ctx.Budget.AddAllocBytes(len(seg.literal)); err != nil {
+				return ir.Value{}, err
+			}
 			b.WriteString(seg.literal)
 		} else {
 			v, err := seg.expr.eval(ctx)
@@ -204,10 +290,13 @@ func (cs CompiledString) Eval(ctx EvalContext) (ir.Value, error) {
 			if err != nil {
 				return ir.Value{}, err
 			}
+			if b.Len()+len(s) > MaxOutputStrLen {
+				return ir.Value{}, fmt.Errorf("%w: interpolated string exceeds %d bytes", ErrEval, MaxOutputStrLen)
+			}
+			if err := ctx.Budget.AddAllocBytes(len(s)); err != nil {
+				return ir.Value{}, err
+			}
 			b.WriteString(s)
-		}
-		if b.Len() > MaxOutputStrLen {
-			return ir.Value{}, fmt.Errorf("%w: interpolated string exceeds %d bytes", ErrEval, MaxOutputStrLen)
 		}
 	}
 	return ir.String(b.String()), nil
@@ -685,10 +774,13 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 			if err != nil {
 				return ir.Value{}, err
 			}
-			b.WriteString(s)
-			if b.Len() > MaxOutputStrLen {
+			if b.Len()+len(s) > MaxOutputStrLen {
 				return ir.Value{}, fmt.Errorf("%w: concat result exceeds %d bytes", ErrEval, MaxOutputStrLen)
 			}
+			if err := ctx.Budget.AddAllocBytes(len(s)); err != nil {
+				return ir.Value{}, err
+			}
+			b.WriteString(s)
 		}
 		return ir.String(b.String()), nil
 	case "upper":
@@ -696,9 +788,20 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, err
 		}
+		if len(s) > MaxOutputStrLen {
+			return ir.Value{}, fmt.Errorf("%w: upper result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+		if err := ctx.Budget.AddAllocBytes(len(s)); err != nil {
+			return ir.Value{}, err
+		}
 		out := strings.ToUpper(s)
 		if len(out) > MaxOutputStrLen {
 			return ir.Value{}, fmt.Errorf("%w: upper result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+		if len(out) > len(s) {
+			if err := ctx.Budget.AddAllocBytes(len(out) - len(s)); err != nil {
+				return ir.Value{}, err
+			}
 		}
 		return ir.String(out), nil
 	case "lower":
@@ -706,9 +809,20 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, err
 		}
+		if len(s) > MaxOutputStrLen {
+			return ir.Value{}, fmt.Errorf("%w: lower result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+		if err := ctx.Budget.AddAllocBytes(len(s)); err != nil {
+			return ir.Value{}, err
+		}
 		out := strings.ToLower(s)
 		if len(out) > MaxOutputStrLen {
 			return ir.Value{}, fmt.Errorf("%w: lower result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+		if len(out) > len(s) {
+			if err := ctx.Budget.AddAllocBytes(len(out) - len(s)); err != nil {
+				return ir.Value{}, err
+			}
 		}
 		return ir.String(out), nil
 	case "trim":
@@ -739,8 +853,12 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if padUnitLen <= 0 {
 			padUnitLen = 1
 		}
-		if int64(len(s))+int64(width-runeLen)*int64(padUnitLen) > int64(MaxOutputStrLen) {
+		finalLen := int64(len(s)) + int64(width-runeLen)*int64(padUnitLen)
+		if finalLen > int64(MaxOutputStrLen) {
 			return ir.Value{}, fmt.Errorf("%w: padded string exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+		if err := ctx.Budget.AddAllocBytes(int(finalLen)); err != nil {
+			return ir.Value{}, err
 		}
 		padStr := strings.Repeat(string(padRune), width-runeLen)
 		if c.name == "pad_left" {
@@ -788,12 +906,14 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if int64(len(s)) > int64(MaxOutputStrLen) {
 			return ir.Value{}, fmt.Errorf("%w: replace input exceeds %d bytes", ErrEval, MaxOutputStrLen)
 		}
+		var estOut int64
 		if oldS == "" {
 			slots := int64(utf8.RuneCountInString(s)) + 1
 			if int64(len(newS)) > 0 && slots > int64(MaxOutputStrLen)/int64(len(newS))+1 {
 				return ir.Value{}, fmt.Errorf("%w: replace result exceeds %d bytes", ErrEval, MaxOutputStrLen)
 			}
-			if int64(len(s))+slots*int64(len(newS)) > int64(MaxOutputStrLen) {
+			estOut = int64(len(s)) + slots*int64(len(newS))
+			if estOut > int64(MaxOutputStrLen) {
 				return ir.Value{}, fmt.Errorf("%w: replace result exceeds %d bytes", ErrEval, MaxOutputStrLen)
 			}
 		} else if len(newS) > len(oldS) {
@@ -802,6 +922,12 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 			if growth > int64(MaxOutputStrLen)-int64(len(s)) {
 				return ir.Value{}, fmt.Errorf("%w: replace result exceeds %d bytes", ErrEval, MaxOutputStrLen)
 			}
+			estOut = int64(len(s)) + growth
+		} else if strings.Contains(s, oldS) {
+			estOut = int64(len(s))
+		}
+		if err := ctx.Budget.AddAllocBytes(int(estOut)); err != nil {
+			return ir.Value{}, err
 		}
 		res := strings.ReplaceAll(s, oldS, newS)
 		if len(res) > MaxOutputStrLen {
@@ -821,7 +947,19 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, err
 		}
-		parts := strings.Split(s, sep)
+		if sep == "" {
+			cur := 0
+			for i := 0; i < len(s); {
+				_, size := utf8.DecodeRuneInString(s[i:])
+				if cur == idx {
+					return ir.String(s[i : i+size]), nil
+				}
+				cur++
+				i += size
+			}
+			return ir.String(""), nil
+		}
+		parts := strings.SplitN(s, sep, idx+2)
 		if idx < 0 || idx >= len(parts) {
 			return ir.String(""), nil
 		}
@@ -1083,8 +1221,12 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, err
 		}
-		if base64.StdEncoding.EncodedLen(len(s)) > MaxOutputStrLen {
+		encLen := base64.StdEncoding.EncodedLen(len(s))
+		if encLen > MaxOutputStrLen {
 			return ir.Value{}, fmt.Errorf("%w: base64_enc result exceeds %d bytes", ErrEval, MaxOutputStrLen)
+		}
+		if err := ctx.Budget.AddAllocBytes(encLen); err != nil {
+			return ir.Value{}, err
 		}
 		return ir.String(base64.StdEncoding.EncodeToString([]byte(s))), nil
 	case "lookup":

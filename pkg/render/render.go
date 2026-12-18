@@ -242,9 +242,12 @@ func (ct *CompiledTemplate) Eval(ctx expr.EvalContext) (ir.Value, bool, error) {
 		return ir.Value{}, false, err
 	}
 	if ct.mapSpec != nil {
-		items := ct.mapSpec.source.EvalSequence(ctx.Scope)
-		if len(items) > MaxRenderedRows {
+		items, exceeded := ct.mapSpec.source.EvalSequenceBounded(ctx.Scope, MaxRenderedRows)
+		if exceeded || len(items) > MaxRenderedRows {
 			return ir.Value{}, false, fmt.Errorf("%w: $map produced %d rows (max %d)", ErrRender, len(items), MaxRenderedRows)
+		}
+		if err := ctx.Budget.AddAllocBytes(2); err != nil {
+			return ir.Value{}, false, err
 		}
 		out := make([]ir.Value, 0, len(items))
 		for idx, elem := range items {
@@ -260,6 +263,9 @@ func (ct *CompiledTemplate) Eval(ctx expr.EvalContext) (ir.Value, bool, error) {
 				return ir.Value{}, false, err
 			}
 			if include {
+				if err := ctx.Budget.AddAllocBytes(1); err != nil {
+					return ir.Value{}, false, err
+				}
 				out = append(out, mapped)
 			}
 		}
@@ -286,18 +292,42 @@ func (ct *CompiledTemplate) Eval(ctx expr.EvalContext) (ir.Value, bool, error) {
 	}
 	switch ct.kind {
 	case ir.KindNull:
+		if err := ctx.Budget.AddAllocBytes(4); err != nil {
+			return ir.Value{}, false, err
+		}
 		return ir.Null(), true, nil
 	case ir.KindBool:
+		n := 5
+		if ct.litBool {
+			n = 4
+		}
+		if err := ctx.Budget.AddAllocBytes(n); err != nil {
+			return ir.Value{}, false, err
+		}
 		return ir.Bool(ct.litBool), true, nil
 	case ir.KindNumber:
+		if err := ctx.Budget.AddAllocBytes(len(ct.litNum.Num)); err != nil {
+			return ir.Value{}, false, err
+		}
 		return ct.litNum, true, nil
 	case ir.KindString:
+		before := ctx.Budget.AllocBytesSnapshot()
 		v, err := ct.strExpr.Eval(ctx)
 		if err != nil {
 			return ir.Value{}, false, err
 		}
+		already := ctx.Budget.AllocBytesSnapshot() - before
+		est := estimateIRBytes(v, ctx.Budget.RemainingAllocBytes()+already+1)
+		if est > already {
+			if err := ctx.Budget.AddAllocBytes(est - already); err != nil {
+				return ir.Value{}, false, err
+			}
+		}
 		return v, true, nil
 	case ir.KindArray:
+		if err := ctx.Budget.AddAllocBytes(2); err != nil {
+			return ir.Value{}, false, err
+		}
 		arr := make([]ir.Value, 0, len(ct.arrItems))
 		for _, child := range ct.arrItems {
 			v, include, err := child.Eval(ctx)
@@ -305,11 +335,17 @@ func (ct *CompiledTemplate) Eval(ctx expr.EvalContext) (ir.Value, bool, error) {
 				return ir.Value{}, false, err
 			}
 			if include {
+				if err := ctx.Budget.AddAllocBytes(1); err != nil {
+					return ir.Value{}, false, err
+				}
 				arr = append(arr, v)
 			}
 		}
 		return ir.Array(arr), true, nil
 	case ir.KindObject:
+		if err := ctx.Budget.AddAllocBytes(2); err != nil {
+			return ir.Value{}, false, err
+		}
 		fields := make([]ir.Field, 0, len(ct.objFields))
 		for _, f := range ct.objFields {
 			v, include, err := f.tmpl.Eval(ctx)
@@ -322,11 +358,50 @@ func (ct *CompiledTemplate) Eval(ctx expr.EvalContext) (ir.Value, bool, error) {
 			if ct.omitNulls && v.Kind == ir.KindNull {
 				continue
 			}
+			if err := ctx.Budget.AddAllocBytes(len(f.key) + 4); err != nil {
+				return ir.Value{}, false, err
+			}
 			fields = append(fields, ir.Field{Key: f.key, Val: v})
 		}
 		return ir.Object(fields), true, nil
 	default:
 		return ir.Null(), true, nil
+	}
+}
+
+func estimateIRBytes(v ir.Value, limit int) int {
+	switch v.Kind {
+	case ir.KindNull:
+		return 4
+	case ir.KindBool:
+		if v.Bool {
+			return 4
+		}
+		return 5
+	case ir.KindNumber:
+		return len(v.Num)
+	case ir.KindString:
+		return len(v.Str) + 2
+	case ir.KindArray:
+		total := 2
+		for _, el := range v.Arr {
+			total += 1 + estimateIRBytes(el, limit-total)
+			if total > limit {
+				return total
+			}
+		}
+		return total
+	case ir.KindObject:
+		total := 2
+		for _, f := range v.Fields {
+			total += len(f.Key) + 4 + estimateIRBytes(f.Val, limit-total)
+			if total > limit {
+				return total
+			}
+		}
+		return total
+	default:
+		return 4
 	}
 }
 
@@ -487,9 +562,6 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := validateXMLTemplate(ct); err != nil {
-			return nil, err
-		}
 		r.Template = ct
 
 	case FormatCSV, FormatTSV:
@@ -595,9 +667,6 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 		}
 		ct, err := CompileTemplate(tmplVal, r.OmitNulls)
 		if err != nil {
-			return nil, err
-		}
-		if err := validateXMLTemplate(ct); err != nil {
 			return nil, err
 		}
 		r.Template = ct
@@ -787,6 +856,8 @@ func (r *CompiledRenderer) Render(ctx expr.EvalContext) ([]byte, string, error) 
 		if rem < maxBytes {
 			maxBytes = rem
 		}
+		ctx.Budget.BeginDispatch(maxBytes)
+		defer ctx.Budget.EndDispatch()
 	}
 	switch r.Format {
 	case FormatJSON:
@@ -840,8 +911,8 @@ func (r *CompiledRenderer) resolveRowContexts(ctx expr.EvalContext) ([]expr.Eval
 		}
 		return []expr.EvalContext{ctx}, nil
 	}
-	items := r.RowsFrom.EvalSequence(ctx.Scope)
-	if len(items) > MaxRenderedRows {
+	items, exceeded := r.RowsFrom.EvalSequenceBounded(ctx.Scope, MaxRenderedRows)
+	if exceeded || len(items) > MaxRenderedRows {
 		return nil, fmt.Errorf("%w: rows_from produced %d rows (max %d)", ErrRender, len(items), MaxRenderedRows)
 	}
 	out := make([]expr.EvalContext, 0, len(items))

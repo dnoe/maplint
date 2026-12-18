@@ -481,8 +481,8 @@ func (p *CompiledProgram) Evaluate(in EvalInput) (EvalResult, error) {
 		if rule.Split == nil {
 			itemScopes = []jsonpath.Scope{baseScope}
 		} else {
-			items := rule.Split.EvalSequence(baseScope)
-			if p.Limits.MaxSplitItems > 0 && len(items) > p.Limits.MaxSplitItems {
+			items, exceeded := rule.Split.EvalSequenceBounded(baseScope, p.Limits.MaxSplitItems)
+			if exceeded || (p.Limits.MaxSplitItems > 0 && len(items) > p.Limits.MaxSplitItems) {
 				return EvalResult{}, fmt.Errorf("%w: rule %q split produced %d items (limit %d)", ErrLimitExceeded, rule.ID, len(items), p.Limits.MaxSplitItems)
 			}
 			rt.SplitItems = len(items)
@@ -534,6 +534,9 @@ func (p *CompiledProgram) Evaluate(in EvalInput) (EvalResult, error) {
 					for _, ch := range out.Headers {
 						hv, err := ch.Expr.EvalString(evalCtx)
 						if err != nil {
+							if errors.Is(err, expr.ErrBudgetBytes) {
+								return EvalResult{}, fmt.Errorf("%w: %w", ErrLimitExceeded, err)
+							}
 							return EvalResult{}, err
 						}
 						if len(hv) > MaxHeaderValueLen {
