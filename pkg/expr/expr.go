@@ -6,9 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -996,7 +996,11 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if bi.BitLen() > decimal.MaxBigIntBits {
 			return ir.Value{}, fmt.Errorf("%w: integer result exceeds %d bits", decimal.ErrNumberTooLarge, decimal.MaxBigIntBits)
 		}
-		return ir.Value{Kind: ir.KindNumber, Num: json.Number(bi.String())}, nil
+		numVal, err := ir.Number(bi.String())
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: int(): %v", decimal.ErrNumberTooLarge, err)
+		}
+		return numVal, nil
 	case "dec_add", "dec_sub", "dec_mul":
 		a, err := decimal.Parse(vals[0].ToScalarAny())
 		if err != nil {
@@ -1044,7 +1048,11 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		}
 		mode := decimal.RoundHalfUp
 		if len(vals) == 4 {
-			mode, _ = vals[3].ScalarString()
+			var mErr error
+			mode, mErr = vals[3].ScalarString()
+			if mErr != nil {
+				return ir.Value{}, fmt.Errorf("%w: dec_div mode: %v", ErrEval, mErr)
+			}
 		}
 		quo, err := decimal.Div(a, b)
 		if err != nil {
@@ -1070,7 +1078,11 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		}
 		mode := decimal.RoundHalfUp
 		if len(vals) == 3 {
-			mode, _ = vals[2].ScalarString()
+			var mErr error
+			mode, mErr = vals[2].ScalarString()
+			if mErr != nil {
+				return ir.Value{}, fmt.Errorf("%w: %s mode: %v", ErrEval, c.name, mErr)
+			}
 		}
 		rounded, err := decimal.Round(a, scale, mode)
 		if err != nil {
@@ -1092,7 +1104,11 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		}
 		mode := decimal.RoundHalfUp
 		if len(vals) == 3 {
-			mode, _ = vals[2].ScalarString()
+			var mErr error
+			mode, mErr = vals[2].ScalarString()
+			if mErr != nil {
+				return ir.Value{}, fmt.Errorf("%w: %s mode: %v", ErrEval, c.name, mErr)
+			}
 		}
 		s, err := decimal.FormatFixed(a, scale, mode)
 		if err != nil {
@@ -1106,7 +1122,11 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		}
 		mode := decimal.RoundHalfUp
 		if len(vals) == 2 {
-			mode, _ = vals[1].ScalarString()
+			var mErr error
+			mode, mErr = vals[1].ScalarString()
+			if mErr != nil {
+				return ir.Value{}, fmt.Errorf("%w: dec_to_cents mode: %v", ErrEval, mErr)
+			}
 		}
 		cents, err := decimal.ToMinorUnits(a, 2, mode)
 		if err != nil {
@@ -1134,7 +1154,11 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		}
 		mode := decimal.RoundHalfUp
 		if len(vals) == 3 {
-			mode, _ = vals[2].ScalarString()
+			var mErr error
+			mode, mErr = vals[2].ScalarString()
+			if mErr != nil {
+				return ir.Value{}, fmt.Errorf("%w: to_minor mode: %v", ErrEval, mErr)
+			}
 		}
 		minor, err := decimal.ToMinorUnits(a, scale, mode)
 		if err != nil {
@@ -1170,8 +1194,14 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, err
 		}
-		inSpec, _ := vals[1].ScalarString()
-		outSpec, _ := vals[2].ScalarString()
+		inSpec, err := vals[1].ScalarString()
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: date_fmt input spec: %v", ErrEval, err)
+		}
+		outSpec, err := vals[2].ScalarString()
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: date_fmt output spec: %v", ErrEval, err)
+		}
 		if strings.TrimSpace(rawVal) == "" {
 			if err := validateDateSpec(inSpec); err != nil {
 				return ir.Value{}, fmt.Errorf("%w: date_fmt: %v", ErrEval, err)
@@ -1187,7 +1217,10 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		}
 		return ir.String(formatted), nil
 	case "now_fmt":
-		outSpec, _ := vals[0].ScalarString()
+		outSpec, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: now_fmt output spec: %v", ErrEval, err)
+		}
 		now := time.Now().UTC()
 		if ctx.Now != nil {
 			now = ctx.Now().UTC()
@@ -1230,27 +1263,48 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		}
 		return ir.String(base64.StdEncoding.EncodeToString([]byte(s))), nil
 	case "lookup":
-		tbl, _ := vals[0].ScalarString()
-		key, _ := vals[1].ScalarString()
+		tbl, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: lookup table: %v", ErrEval, err)
+		}
+		key, err := vals[1].ScalarString()
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: lookup key: %v", ErrEval, err)
+		}
 		field := ""
 		if len(vals) == 3 {
-			field, _ = vals[2].ScalarString()
+			field, err = vals[2].ScalarString()
+			if err != nil {
+				return ir.Value{}, fmt.Errorf("%w: lookup field: %v", ErrEval, err)
+			}
 		}
 		return ctx.Dicts.LookupStrict(tbl, key, field)
 	case "lookup_or":
-		tbl, _ := vals[0].ScalarString()
-		key, _ := vals[1].ScalarString()
+		tbl, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: lookup_or table: %v", ErrEval, err)
+		}
+		key, err := vals[1].ScalarString()
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: lookup_or key: %v", ErrEval, err)
+		}
 		fallback := vals[2]
 		field := ""
 		if len(vals) == 4 {
-			field, _ = vals[3].ScalarString()
+			field, err = vals[3].ScalarString()
+			if err != nil {
+				return ir.Value{}, fmt.Errorf("%w: lookup_or field: %v", ErrEval, err)
+			}
 		}
 		return ctx.Dicts.LookupOr(tbl, key, fallback, field), nil
 	case "lookup_pass":
 		if vals[1].Kind == ir.KindNull {
 			return ir.Null(), nil
 		}
-		tbl, _ := vals[0].ScalarString()
+		tbl, err := vals[0].ScalarString()
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: lookup_pass table: %v", ErrEval, err)
+		}
 		key, err := vals[1].ScalarString()
 		if err != nil {
 			return ir.Value{}, err
@@ -1412,6 +1466,10 @@ func renderTime(t time.Time, outSpec string) (string, error) {
 	case "UNIX", "EPOCH", "UNIX_SEC":
 		return strconv.FormatInt(t.Unix(), 10), nil
 	case "UNIX_MS", "EPOCH_MS":
+		sec := t.Unix()
+		if sec > math.MaxInt64/1000 || sec < math.MinInt64/1000 {
+			return "", fmt.Errorf("timestamp %d overflows int64 milliseconds", sec)
+		}
 		return strconv.FormatInt(t.UnixMilli(), 10), nil
 	default:
 		layout, err := resolveDateLayout(outSpec)

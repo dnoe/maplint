@@ -17,7 +17,7 @@ func FuzzExprCompileAndEval(f *testing.F) {
 	f.Add("${date_fmt($.d, 'YYYYMMDD', 'YYYY-MM-DD')}", `{"d":"20261214"}`)
 	f.Add("${coalesce($.a, $.b, 'fallback')}", `{"b":"ok"}`)
 	f.Add("${pad_left('42', 100000, '0')}", `{}`)
-	f.Add("${hmac_sha256('sec', $.msg)}", `{"msg":"hello"}`)
+	f.Add("${hmac_sha256_hex('sec', $.msg)}", `{"msg":"hello"}`)
 
 	dicts := dict.Catalog{
 		Inline: map[string]dict.Table{

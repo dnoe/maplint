@@ -19,7 +19,7 @@ func FuzzPipelineCompileAndEvaluate(f *testing.F) {
     {"id": "c", "format": "csv", "rows_from": "$.items[*]", "columns": [{"header": "sku", "value": "${$item.sku}"}]},
     {"id": "t", "format": "tsv", "rows_from": "$.items[*]", "columns": [{"header": "sku", "value": "${$item.sku}"}]},
     {"id": "fw", "format": "fixed_width", "rows_from": "$.items[*]", "columns": [{"width": 8, "value": "${$item.sku}"}]},
-    {"id": "x", "format": "xml", "root": "order", "template": {"id": "${$.id}"}},
+    {"id": "x", "format": "xml", "xml_root": "order", "template": {"id": "${$.id}"}},
     {"id": "fm", "format": "form", "template": {"id": "${$.id}"}}
   ]
 }`), []byte(`{"id":"PO-1","amt":"12.34","items":[{"sku":"SKU1"},{"sku":"SKU2"}]}`))

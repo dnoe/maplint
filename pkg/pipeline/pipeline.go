@@ -161,6 +161,23 @@ func Compile(raw []byte, lim Limits) (*CompiledProgram, error) {
 	if root.Kind != ir.KindObject {
 		return nil, fmt.Errorf("%w: program root must be an object", ErrInvalidProgram)
 	}
+	if _, hasRules := root.Get("rules"); hasRules {
+		for _, f := range root.Fields {
+			switch f.Key {
+			case "maps", "rules":
+			default:
+				return nil, fmt.Errorf("%w: unknown program root key %q", ErrInvalidProgram, f.Key)
+			}
+		}
+	} else {
+		for _, f := range root.Fields {
+			switch f.Key {
+			case "maps", "id", "name", "enabled", "stop", "when", "split", "split_var", "outputs":
+			default:
+				return nil, fmt.Errorf("%w: unknown program root key %q", ErrInvalidProgram, f.Key)
+			}
+		}
+	}
 
 	prog := &CompiledProgram{
 		Limits:         lim,
@@ -217,24 +234,62 @@ func Compile(raw []byte, lim Limits) (*CompiledProgram, error) {
 	return prog, nil
 }
 
+func validateControlID(kind, id string) error {
+	if len(id) > 128 {
+		return fmt.Errorf("%w: %s exceeds 128 bytes", ErrInvalidProgram, kind)
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x20 || id[i] == 0x7f {
+			return fmt.Errorf("%w: %s contains disallowed control character", ErrInvalidProgram, kind)
+		}
+	}
+	return nil
+}
+
 func compileRule(v ir.Value, idx int, requireTargetURL bool) (CompiledRule, error) {
 	if v.Kind != ir.KindObject {
 		return CompiledRule{}, fmt.Errorf("%w: rule[%d] must be an object", ErrInvalidProgram, idx)
 	}
+	for _, f := range v.Fields {
+		switch f.Key {
+		case "maps", "id", "name", "enabled", "stop", "when", "split", "split_var", "outputs":
+		default:
+			return CompiledRule{}, fmt.Errorf("%w: unknown rule key %q", ErrInvalidProgram, f.Key)
+		}
+	}
 	id := fmt.Sprintf("rule_%d", idx+1)
-	if idv, ok := v.Get("id"); ok && idv.Kind == ir.KindString && strings.TrimSpace(idv.Str) != "" {
-		id = strings.TrimSpace(idv.Str)
+	if idv, ok := v.Get("id"); ok && idv.Kind != ir.KindNull {
+		if idv.Kind != ir.KindString {
+			return CompiledRule{}, fmt.Errorf("%w: rule 'id' must be a string", ErrInvalidProgram)
+		}
+		if s := strings.TrimSpace(idv.Str); s != "" {
+			if err := validateControlID("rule id", s); err != nil {
+				return CompiledRule{}, err
+			}
+			id = s
+		}
 	}
 	name := id
-	if nv, ok := v.Get("name"); ok && nv.Kind == ir.KindString && strings.TrimSpace(nv.Str) != "" {
-		name = strings.TrimSpace(nv.Str)
+	if nv, ok := v.Get("name"); ok && nv.Kind != ir.KindNull {
+		if nv.Kind != ir.KindString {
+			return CompiledRule{}, fmt.Errorf("%w: rule %q 'name' must be a string", ErrInvalidProgram, id)
+		}
+		if s := strings.TrimSpace(nv.Str); s != "" {
+			name = s
+		}
 	}
 	enabled := true
-	if ev, ok := v.Get("enabled"); ok && ev.Kind == ir.KindBool {
+	if ev, ok := v.Get("enabled"); ok {
+		if ev.Kind != ir.KindBool {
+			return CompiledRule{}, fmt.Errorf("%w: rule %q 'enabled' must be a boolean", ErrInvalidProgram, id)
+		}
 		enabled = ev.Bool
 	}
 	stop := false
-	if sv, ok := v.Get("stop"); ok && sv.Kind == ir.KindBool {
+	if sv, ok := v.Get("stop"); ok {
+		if sv.Kind != ir.KindBool {
+			return CompiledRule{}, fmt.Errorf("%w: rule %q 'stop' must be a boolean", ErrInvalidProgram, id)
+		}
 		stop = sv.Bool
 	}
 
@@ -301,28 +356,60 @@ func compileOutput(v ir.Value, ruleID string, idx int, requireTargetURL bool) (C
 	if v.Kind != ir.KindObject {
 		return CompiledOutput{}, fmt.Errorf("%w: rule %q output[%d] must be an object", ErrInvalidProgram, ruleID, idx)
 	}
+	for _, f := range v.Fields {
+		switch f.Key {
+		case "id", "name", "mode", "target_url", "signing_secret", "headers",
+			"format", "template", "pretty", "omit_nulls", "line_ending",
+			"rows_from", "row_var", "row_filter",
+			"columns", "header_columns", "trailer_columns", "delimiter", "include_header", "escape_formulas",
+			"xml_root", "xml_item_tag", "xml_declaration", "content_type":
+		default:
+			return CompiledOutput{}, fmt.Errorf("%w: rule %q output[%d] unknown key %q", ErrInvalidProgram, ruleID, idx, f.Key)
+		}
+	}
 	id := fmt.Sprintf("%s_out_%d", ruleID, idx+1)
-	if idv, ok := v.Get("id"); ok && idv.Kind == ir.KindString && strings.TrimSpace(idv.Str) != "" {
-		id = strings.TrimSpace(idv.Str)
+	if idv, ok := v.Get("id"); ok && idv.Kind != ir.KindNull {
+		if idv.Kind != ir.KindString {
+			return CompiledOutput{}, fmt.Errorf("%w: rule %q output[%d] 'id' must be a string", ErrInvalidProgram, ruleID, idx)
+		}
+		if s := strings.TrimSpace(idv.Str); s != "" {
+			if err := validateControlID("output id", s); err != nil {
+				return CompiledOutput{}, err
+			}
+			id = s
+		}
 	}
 	name := id
-	if nv, ok := v.Get("name"); ok && nv.Kind == ir.KindString && strings.TrimSpace(nv.Str) != "" {
-		name = strings.TrimSpace(nv.Str)
+	if nv, ok := v.Get("name"); ok && nv.Kind != ir.KindNull {
+		if nv.Kind != ir.KindString {
+			return CompiledOutput{}, fmt.Errorf("%w: output %q 'name' must be a string", ErrInvalidProgram, id)
+		}
+		if s := strings.TrimSpace(nv.Str); s != "" {
+			name = s
+		}
 	}
 	mode := ModePrimary
-	if mv, ok := v.Get("mode"); ok && mv.Kind == ir.KindString && strings.TrimSpace(mv.Str) != "" {
-		switch strings.ToLower(strings.TrimSpace(mv.Str)) {
-		case ModePrimary:
-			mode = ModePrimary
-		case ModeTee, "shadow", "best_effort":
-			mode = ModeTee
-		default:
-			return CompiledOutput{}, fmt.Errorf("%w: output %q mode must be 'primary' or 'tee'", ErrInvalidProgram, id)
+	if mv, ok := v.Get("mode"); ok && mv.Kind != ir.KindNull {
+		if mv.Kind != ir.KindString {
+			return CompiledOutput{}, fmt.Errorf("%w: output %q 'mode' must be a string", ErrInvalidProgram, id)
+		}
+		if strings.TrimSpace(mv.Str) != "" {
+			switch strings.ToLower(strings.TrimSpace(mv.Str)) {
+			case ModePrimary:
+				mode = ModePrimary
+			case ModeTee, "shadow", "best_effort":
+				mode = ModeTee
+			default:
+				return CompiledOutput{}, fmt.Errorf("%w: output %q mode must be 'primary' or 'tee'", ErrInvalidProgram, id)
+			}
 		}
 	}
 
 	targetURL := ""
-	if tv, ok := v.Get("target_url"); ok && tv.Kind == ir.KindString {
+	if tv, ok := v.Get("target_url"); ok && tv.Kind != ir.KindNull {
+		if tv.Kind != ir.KindString {
+			return CompiledOutput{}, fmt.Errorf("%w: output %q 'target_url' must be a string", ErrInvalidProgram, id)
+		}
 		targetURL = strings.TrimSpace(tv.Str)
 	}
 	if requireTargetURL && targetURL == "" {
@@ -330,7 +417,10 @@ func compileOutput(v ir.Value, ruleID string, idx int, requireTargetURL bool) (C
 	}
 
 	signingSecret := ""
-	if ssv, ok := v.Get("signing_secret"); ok && ssv.Kind == ir.KindString {
+	if ssv, ok := v.Get("signing_secret"); ok && ssv.Kind != ir.KindNull {
+		if ssv.Kind != ir.KindString {
+			return CompiledOutput{}, fmt.Errorf("%w: output %q 'signing_secret' must be a string", ErrInvalidProgram, id)
+		}
 		signingSecret = strings.TrimSpace(ssv.Str)
 	}
 
@@ -342,10 +432,16 @@ func compileOutput(v ir.Value, ruleID string, idx int, requireTargetURL bool) (C
 		if len(hv.Fields) > MaxHeadersPerOutput {
 			return CompiledOutput{}, fmt.Errorf("%w: output %q defines %d headers (max %d)", ErrLimitExceeded, id, len(hv.Fields), MaxHeadersPerOutput)
 		}
+		seenHdr := make(map[string]string, len(hv.Fields))
 		for _, hf := range hv.Fields {
 			if err := validateHeaderName(hf.Key); err != nil {
 				return CompiledOutput{}, fmt.Errorf("output %q header %q: %w", id, hf.Key, err)
 			}
+			low := strings.ToLower(hf.Key)
+			if prev, dup := seenHdr[low]; dup {
+				return CompiledOutput{}, fmt.Errorf("%w: output %q duplicate header %q (collides with %q)", ErrInvalidProgram, id, hf.Key, prev)
+			}
+			seenHdr[low] = hf.Key
 			rawExpr, err := hf.Val.ScalarString()
 			if err != nil {
 				return CompiledOutput{}, err
@@ -385,9 +481,13 @@ func validateHeaderName(k string) error {
 			return fmt.Errorf("%w: illegal character in header name", ErrInvalidProgram)
 		}
 	}
-	// Block hop-by-hop, proxy, auth, and signature header overrides.
-	switch strings.ToLower(k) {
-	case "host", "content-length", "transfer-encoding", "connection", "upgrade",
+	// Block hop-by-hop, proxy, auth, reserved transport, and signature header overrides.
+	low := strings.ToLower(k)
+	if strings.HasPrefix(low, "x-maphook-") {
+		return fmt.Errorf("%w: restricted header %q", ErrInvalidProgram, k)
+	}
+	switch low {
+	case "host", "content-length", "content-type", "user-agent", "transfer-encoding", "connection", "upgrade",
 		"te", "trailer", "keep-alive", "proxy-connection", "proxy-authenticate",
 		"proxy-authorization", "authorization", "cookie",
 		"x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded",

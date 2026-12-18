@@ -264,11 +264,11 @@ func parseYAMLSeq(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Valu
 			pos = nextPos
 			continue
 		}
-		// Inline JSON object/array or inline map item `- key: val`
+		// Inline JSON/YAML flow object/array or inline map item `- key: val`
 		if strings.HasPrefix(rest, "{") || strings.HasPrefix(rest, "[") {
-			elem, err := ir.DecodeJSON(stripJSONCCommentsAndTrailingCommas([]byte(rest)))
+			elem, err := parseYAMLFlowOrJSON(rest, lineNo, depth+1)
 			if err != nil {
-				return ir.Value{}, pos, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, err)
+				return ir.Value{}, pos, err
 			}
 			items = append(items, elem)
 			continue
@@ -338,7 +338,7 @@ func parseYAMLMap(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Valu
 		var val ir.Value
 		var err error
 		if vPart == "" {
-			if pos < len(lines) && lines[pos].indent > baseIndent {
+			if pos < len(lines) && (lines[pos].indent > baseIndent || (lines[pos].indent == baseIndent && (lines[pos].text == "-" || strings.HasPrefix(lines[pos].text, "- ")))) {
 				val, pos, err = parseYAMLBlock(lines, pos, lines[pos].indent, depth+1)
 				if err != nil {
 					return ir.Value{}, pos, err
@@ -418,11 +418,7 @@ func unquoteYAMLKey(k string) (string, error) {
 func parseYAMLScalarOrInline(raw string, lineNo int) (ir.Value, error) {
 	s := strings.TrimSpace(raw)
 	if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
-		val, err := ir.DecodeJSON(stripJSONCCommentsAndTrailingCommas([]byte(s)))
-		if err != nil {
-			return ir.Value{}, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, err)
-		}
-		return val, nil
+		return parseYAMLFlowOrJSON(s, lineNo, 0)
 	}
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
 		uq, err := strconv.Unquote(s)
@@ -452,4 +448,136 @@ func parseYAMLScalarOrInline(raw string, lineNo int) (ir.Value, error) {
 
 func isJSONNumberLiteral(s string) bool {
 	return decimal.ValidateJSONNumber(s) == nil
+}
+
+func parseYAMLFlowOrJSON(raw string, lineNo int, depth int) (ir.Value, error) {
+	if depth > maxYAMLDepth {
+		return ir.Value{}, fmt.Errorf("%w: YAML flow nesting exceeds %d", ErrInvalidSpec, maxYAMLDepth)
+	}
+	if val, err := ir.DecodeJSON(stripJSONCCommentsAndTrailingCommas([]byte(raw))); err == nil {
+		return val, nil
+	}
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		inner := strings.TrimSpace(s[1 : len(s)-1])
+		if inner == "" {
+			return ir.Array([]ir.Value{}), nil
+		}
+		parts, err := splitYAMLFlowItems(inner, lineNo)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		out := make([]ir.Value, 0, len(parts))
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			var elem ir.Value
+			if strings.HasPrefix(p, "[") || strings.HasPrefix(p, "{") {
+				elem, err = parseYAMLFlowOrJSON(p, lineNo, depth+1)
+			} else {
+				elem, err = parseYAMLScalarOrInline(p, lineNo)
+			}
+			if err != nil {
+				return ir.Value{}, err
+			}
+			out = append(out, elem)
+		}
+		return ir.Array(out), nil
+	}
+	if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
+		inner := strings.TrimSpace(s[1 : len(s)-1])
+		if inner == "" {
+			return ir.Object([]ir.Field{}), nil
+		}
+		parts, err := splitYAMLFlowItems(inner, lineNo)
+		if err != nil {
+			return ir.Value{}, err
+		}
+		fields := make([]ir.Field, 0, len(parts))
+		seen := make(map[string]int, len(parts))
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			k, vPart, ok := splitYAMLKeyVal(p)
+			if !ok {
+				return ir.Value{}, fmt.Errorf("%w: invalid YAML flow map entry %q at line %d", ErrInvalidSpec, p, lineNo)
+			}
+			var val ir.Value
+			if strings.HasPrefix(vPart, "[") || strings.HasPrefix(vPart, "{") {
+				val, err = parseYAMLFlowOrJSON(vPart, lineNo, depth+1)
+			} else {
+				val, err = parseYAMLScalarOrInline(vPart, lineNo)
+			}
+			if err != nil {
+				return ir.Value{}, err
+			}
+			if idx, dup := seen[k]; dup {
+				fields[idx] = ir.Field{Key: k, Val: val}
+			} else {
+				seen[k] = len(fields)
+				fields = append(fields, ir.Field{Key: k, Val: val})
+			}
+		}
+		return ir.Object(fields), nil
+	}
+	return ir.Value{}, fmt.Errorf("%w: invalid YAML flow collection at line %d", ErrInvalidSpec, lineNo)
+}
+
+func splitYAMLFlowItems(s string, lineNo int) ([]string, error) {
+	var parts []string
+	start := 0
+	depth := 0
+	inSingle := false
+	inDouble := false
+	esc := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inDouble {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '[', '{':
+			depth++
+		case ']', '}':
+			depth--
+			if depth < 0 {
+				return nil, fmt.Errorf("%w: unmatched closing bracket in YAML flow collection at line %d", ErrInvalidSpec, lineNo)
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if inSingle || inDouble || depth != 0 {
+		return nil, fmt.Errorf("%w: unclosed YAML flow collection at line %d", ErrInvalidSpec, lineNo)
+	}
+	parts = append(parts, s[start:])
+	return parts, nil
 }

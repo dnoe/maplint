@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 
 	"github.com/dnoe/maplint/pkg/dict"
@@ -129,6 +130,7 @@ func handleMCPRequest(req rpcRequest) rpcResponse {
 							"program":      map[string]any{"type": "string", "description": "Mapping program in JSON, JSONC, or YAML"},
 							"payload":      map[string]any{"type": "string", "description": "Sample input JSON payload"},
 							"dictionaries": map[string]any{"type": "string", "description": "Optional shared dictionaries JSON/YAML"},
+							"headers":      map[string]any{"type": "object", "description": "Optional simulated inbound HTTP headers map"},
 						},
 						"required": []string{"program", "payload"},
 					},
@@ -215,12 +217,25 @@ func dispatchMCPTool(name string, args map[string]json.RawMessage) (string, bool
 				return fmt.Sprintf("DICT_ERROR: %v", err), true
 			}
 		}
+		hdrs := make(http.Header)
+		if hdrBytes, hasHdrs, err := extractMCPArgBytes(args, "headers"); err != nil {
+			return fmt.Sprintf("EVAL_ERROR: decode headers: %v", err), true
+		} else if hasHdrs && len(bytes.TrimSpace(hdrBytes)) > 0 {
+			var hm map[string]string
+			if err := json.Unmarshal(hdrBytes, &hm); err != nil {
+				return fmt.Sprintf("EVAL_ERROR: invalid headers object: %v", err), true
+			}
+			for k, v := range hm {
+				hdrs.Set(k, v)
+			}
+		}
 		payloadBytes, _, err := extractMCPArgBytes(args, "payload")
 		if err != nil {
 			return fmt.Sprintf("EVAL_ERROR: decode payload: %v", err), true
 		}
 		res, err := prog.Evaluate(pipeline.EvalInput{
 			Payload:     payloadBytes,
+			Headers:     hdrs,
 			SharedDicts: shared,
 			IncludeBody: true,
 		})

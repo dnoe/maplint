@@ -62,7 +62,7 @@ func printUsage(w io.Writer) {
 
 Usage:
   maplint validate <program.json|yaml>
-  maplint eval     --map <program.json|yaml> [--in <payload.json>] [--dicts <shared.json>] [--raw]
+  maplint eval     --map <program.json|yaml> [--in <payload.json>] [--dicts <shared.json>] [--header K:V] [--headers JSON] [--raw]
   maplint test     <suite.json|yaml>
   maplint mcp
   maplint version
@@ -105,18 +105,34 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+type headerListFlag []string
+
+func (h *headerListFlag) String() string { return strings.Join(*h, ", ") }
+func (h *headerListFlag) Set(v string) error {
+	*h = append(*h, v)
+	return nil
+}
+
 func runEval(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	mapPath := fs.String("map", "", "path to mapping program (.json, .jsonc, or .yaml)")
 	inPath := fs.String("in", "-", "path to input JSON event (or '-' for stdin)")
 	dictsPath := fs.String("dicts", "", "optional path to simulated Tier 2 shared dictionaries JSON/YAML")
+	headersJSON := fs.String("headers", "", "optional JSON object of simulated inbound HTTP headers")
 	rawOut := fs.Bool("raw", false, "print only the first rendered dispatch body bytes")
+	var headerFlags headerListFlag
+	fs.Var(&headerFlags, "header", "simulated inbound HTTP header in 'Key: Value' form (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "unexpected positional argument(s): %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintln(stderr, "usage: maplint eval --map <program.json|yaml> [--in <event.json>] [--dicts <dicts.json>] [--header K:V] [--headers JSON] [--raw]")
+		return 2
+	}
 	if *mapPath == "" {
-		fmt.Fprintln(stderr, "usage: maplint eval --map <program.json|yaml> [--in <event.json>] [--dicts <dicts.json>] [--raw]")
+		fmt.Fprintln(stderr, "usage: maplint eval --map <program.json|yaml> [--in <event.json>] [--dicts <dicts.json>] [--header K:V] [--headers JSON] [--raw]")
 		return 2
 	}
 	progBytes, err := os.ReadFile(*mapPath)
@@ -130,20 +146,50 @@ func runEval(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	const maxInputBytes = 4 << 20
 	var payload []byte
 	if *inPath == "" || *inPath == "-" {
-		const maxStdinBytes = 4 << 20
-		payload, err = io.ReadAll(io.LimitReader(stdin, maxStdinBytes+1))
-		if err == nil && len(payload) > maxStdinBytes {
-			fmt.Fprintf(stderr, "read input: stdin exceeds %d bytes limit\n", maxStdinBytes)
+		payload, err = io.ReadAll(io.LimitReader(stdin, maxInputBytes+1))
+		if err == nil && len(payload) > maxInputBytes {
+			fmt.Fprintf(stderr, "read input: stdin exceeds %d bytes limit\n", maxInputBytes)
 			return 1
 		}
 	} else {
-		payload, err = os.ReadFile(*inPath)
+		f, openErr := os.Open(*inPath)
+		if openErr != nil {
+			fmt.Fprintf(stderr, "read input: %v\n", openErr)
+			return 1
+		}
+		payload, err = io.ReadAll(io.LimitReader(f, maxInputBytes+1))
+		_ = f.Close()
+		if err == nil && len(payload) > maxInputBytes {
+			fmt.Fprintf(stderr, "read input: file exceeds %d bytes limit\n", maxInputBytes)
+			return 1
+		}
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "read input: %v\n", err)
 		return 1
+	}
+
+	hdrs := make(http.Header)
+	if strings.TrimSpace(*headersJSON) != "" {
+		var hm map[string]string
+		if err := json.Unmarshal([]byte(*headersJSON), &hm); err != nil {
+			fmt.Fprintf(stderr, "parse --headers: %v\n", err)
+			return 2
+		}
+		for k, v := range hm {
+			hdrs.Set(k, v)
+		}
+	}
+	for _, hf := range headerFlags {
+		idx := strings.IndexByte(hf, ':')
+		if idx <= 0 {
+			fmt.Fprintf(stderr, "invalid --header %q (expected Key:Value)\n", hf)
+			return 2
+		}
+		hdrs.Set(strings.TrimSpace(hf[:idx]), strings.TrimSpace(hf[idx+1:]))
 	}
 
 	var shared map[string]dict.Table
@@ -162,6 +208,7 @@ func runEval(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	res, err := prog.Evaluate(pipeline.EvalInput{
 		Payload:     payload,
+		Headers:     hdrs,
 		SharedDicts: shared,
 		IncludeBody: true,
 	})
@@ -200,13 +247,24 @@ func parseSharedDictsFile(raw []byte) (map[string]dict.Table, error) {
 }
 
 // runTest executes a golden fixture test suite (.json/.jsonc/.yaml) containing:
-// { "program": {...}, "dictionaries": {...}, "cases": [ { "name": "...", "input": {...}, "expect_matched": true, "expect_body": "...", "expect_json": {...}, "expect_error": "..." } ] }
+// { "program": {...}, "dictionaries": {...}, "cases": [ { "name": "...", "input": {...}, "expect_matched": true, "expect_body": "...", "expect_json": {...}, "expect_headers": {...}, "expect_outputs": [...], "expect_error": "..." } ] }
 func runTest(args []string, stdout, stderr io.Writer) int {
-	if len(args) != 1 {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "usage: maplint test <suite.json|yaml>")
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
 		fmt.Fprintln(stderr, "usage: maplint test <suite.json|yaml>")
 		return 2
 	}
-	raw, err := os.ReadFile(args[0])
+	raw, err := os.ReadFile(fs.Arg(0))
 	if err != nil {
 		fmt.Fprintf(stderr, "read suite: %v\n", err)
 		return 1
@@ -221,6 +279,14 @@ func runTest(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "invalid suite document: %v\n", err)
 		return 1
 	}
+	for _, f := range root.Fields {
+		switch f.Key {
+		case "program", "dictionaries", "cases":
+		default:
+			fmt.Fprintf(stderr, "invalid suite: unknown top-level key %q\n", f.Key)
+			return 1
+		}
+	}
 	progVal, ok := root.Get("program")
 	if !ok {
 		fmt.Fprintln(stderr, "suite missing 'program' field")
@@ -234,7 +300,11 @@ func runTest(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var shared map[string]dict.Table
-	if dictsVal, ok := root.Get("dictionaries"); ok && dictsVal.Kind == ir.KindObject {
+	if dictsVal, ok := root.Get("dictionaries"); ok && dictsVal.Kind != ir.KindNull {
+		if dictsVal.Kind != ir.KindObject {
+			fmt.Fprintln(stderr, "suite 'dictionaries' must be an object")
+			return 1
+		}
 		shared, _, err = dict.ParseInlineMaps(dictsVal, 100000)
 		if err != nil {
 			fmt.Fprintf(stderr, "suite dictionaries: %v\n", err)
@@ -274,6 +344,13 @@ func executeSuiteCase(prog *pipeline.CompiledProgram, shared map[string]dict.Tab
 	if c.Kind != ir.KindObject {
 		return errors.New("case must be an object")
 	}
+	for _, f := range c.Fields {
+		switch f.Key {
+		case "name", "input", "headers", "expect_error", "expect_matched", "expect_dispatches", "expect_json", "expect_body", "expect_headers", "expect_outputs":
+		default:
+			return fmt.Errorf("unknown case key %q", f.Key)
+		}
+	}
 	inVal, ok := c.Get("input")
 	if !ok {
 		return errors.New("case missing 'input'")
@@ -290,9 +367,15 @@ func executeSuiteCase(prog *pipeline.CompiledProgram, shared map[string]dict.Tab
 	}
 
 	hdrs := make(http.Header)
-	if hv, ok := c.Get("headers"); ok && hv.Kind == ir.KindObject {
+	if hv, ok := c.Get("headers"); ok && hv.Kind != ir.KindNull {
+		if hv.Kind != ir.KindObject {
+			return errors.New("'headers' must be an object")
+		}
 		for _, f := range hv.Fields {
-			s, _ := f.Val.ScalarString()
+			s, err := f.Val.ScalarString()
+			if err != nil {
+				return fmt.Errorf("header %q: %w", f.Key, err)
+			}
 			hdrs.Set(f.Key, s)
 		}
 	}
@@ -304,7 +387,10 @@ func executeSuiteCase(prog *pipeline.CompiledProgram, shared map[string]dict.Tab
 		IncludeBody: true,
 	})
 
-	if expErrVal, hasExpErr := c.Get("expect_error"); hasExpErr && expErrVal.Kind == ir.KindString && expErrVal.Str != "" {
+	if expErrVal, hasExpErr := c.Get("expect_error"); hasExpErr {
+		if expErrVal.Kind != ir.KindString || expErrVal.Str == "" {
+			return errors.New("'expect_error' must be a non-empty string")
+		}
 		if evalErr == nil {
 			return fmt.Errorf("expected error containing %q, got nil", expErrVal.Str)
 		}
@@ -317,12 +403,18 @@ func executeSuiteCase(prog *pipeline.CompiledProgram, shared map[string]dict.Tab
 		return fmt.Errorf("unexpected evaluation error: %v", evalErr)
 	}
 
-	if expMatched, ok := c.Get("expect_matched"); ok && expMatched.Kind == ir.KindBool {
+	if expMatched, ok := c.Get("expect_matched"); ok {
+		if expMatched.Kind != ir.KindBool {
+			return errors.New("'expect_matched' must be a boolean")
+		}
 		if res.Matched != expMatched.Bool {
 			return fmt.Errorf("expected matched=%v, got %v", expMatched.Bool, res.Matched)
 		}
 	}
-	if expDispatches, ok := c.Get("expect_dispatches"); ok && expDispatches.Kind == ir.KindNumber {
+	if expDispatches, ok := c.Get("expect_dispatches"); ok {
+		if expDispatches.Kind != ir.KindNumber {
+			return errors.New("'expect_dispatches' must be an integer number")
+		}
 		if fmt.Sprintf("%d", len(res.Dispatches)) != expDispatches.Num.String() {
 			return fmt.Errorf("expected %s dispatches, got %d", expDispatches.Num.String(), len(res.Dispatches))
 		}
@@ -340,12 +432,100 @@ func executeSuiteCase(prog *pipeline.CompiledProgram, shared map[string]dict.Tab
 			return fmt.Errorf("JSON mismatch:\n  want: %s\n  got:  %s", string(expBytes), string(bytes.TrimSpace(res.Dispatches[0].Body)))
 		}
 	}
-	if expBody, ok := c.Get("expect_body"); ok && expBody.Kind == ir.KindString {
+	if expBody, ok := c.Get("expect_body"); ok {
+		if expBody.Kind != ir.KindString {
+			return errors.New("'expect_body' must be a string")
+		}
 		if len(res.Dispatches) == 0 {
 			return errors.New("expected dispatch output for expect_body, got 0 dispatches")
 		}
 		if string(res.Dispatches[0].Body) != expBody.Str {
 			return fmt.Errorf("body mismatch:\n  want: %q\n  got:  %q", expBody.Str, string(res.Dispatches[0].Body))
+		}
+	}
+	if expHdrs, ok := c.Get("expect_headers"); ok {
+		if expHdrs.Kind != ir.KindObject {
+			return errors.New("'expect_headers' must be an object")
+		}
+		if len(res.Dispatches) == 0 {
+			return errors.New("expected dispatch output for expect_headers, got 0 dispatches")
+		}
+		if err := assertDispatchHeaders(res.Dispatches[0].Headers, expHdrs); err != nil {
+			return err
+		}
+	}
+	if expOuts, ok := c.Get("expect_outputs"); ok {
+		if expOuts.Kind != ir.KindArray {
+			return errors.New("'expect_outputs' must be an array")
+		}
+		if len(expOuts.Arr) != len(res.Dispatches) {
+			return fmt.Errorf("expect_outputs length %d != actual dispatches %d", len(expOuts.Arr), len(res.Dispatches))
+		}
+		for i, eo := range expOuts.Arr {
+			if eo.Kind != ir.KindObject {
+				return fmt.Errorf("expect_outputs[%d] must be an object", i)
+			}
+			for _, f := range eo.Fields {
+				switch f.Key {
+				case "body", "json", "headers", "format", "mode":
+				default:
+					return fmt.Errorf("expect_outputs[%d] unknown key %q", i, f.Key)
+				}
+			}
+			d := res.Dispatches[i]
+			if fv, hasF := eo.Get("format"); hasF {
+				if fv.Kind != ir.KindString || fv.Str != d.Format {
+					return fmt.Errorf("dispatch[%d] format=%q want %q", i, d.Format, fv.Str)
+				}
+			}
+			if mv, hasM := eo.Get("mode"); hasM {
+				if mv.Kind != ir.KindString || mv.Str != d.Mode {
+					return fmt.Errorf("dispatch[%d] mode=%q want %q", i, d.Mode, mv.Str)
+				}
+			}
+			if bv, hasB := eo.Get("body"); hasB {
+				if bv.Kind != ir.KindString {
+					return fmt.Errorf("expect_outputs[%d].body must be a string", i)
+				}
+				if string(d.Body) != bv.Str {
+					return fmt.Errorf("dispatch[%d] body mismatch:\n  want: %q\n  got:  %q", i, bv.Str, string(d.Body))
+				}
+			}
+			if jv, hasJ := eo.Get("json"); hasJ {
+				actualVal, err := ir.DecodeJSON(d.Body)
+				if err != nil {
+					return fmt.Errorf("dispatch[%d] decode JSON: %v", i, err)
+				}
+				if !ir.Equal(actualVal, jv) {
+					expBytes, _ := ir.EncodeJSON(jv, false)
+					return fmt.Errorf("dispatch[%d] JSON mismatch:\n  want: %s\n  got:  %s", i, string(expBytes), string(bytes.TrimSpace(d.Body)))
+				}
+			}
+			if hv, hasH := eo.Get("headers"); hasH {
+				if hv.Kind != ir.KindObject {
+					return fmt.Errorf("expect_outputs[%d].headers must be an object", i)
+				}
+				if err := assertDispatchHeaders(d.Headers, hv); err != nil {
+					return fmt.Errorf("dispatch[%d]: %w", i, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func assertDispatchHeaders(actual map[string]string, expected ir.Value) error {
+	for _, f := range expected.Fields {
+		want, err := f.Val.ScalarString()
+		if err != nil {
+			return fmt.Errorf("expected header %q: %w", f.Key, err)
+		}
+		got, exists := actual[f.Key]
+		if !exists {
+			return fmt.Errorf("missing expected header %q", f.Key)
+		}
+		if got != want {
+			return fmt.Errorf("header %q=%q want %q", f.Key, got, want)
 		}
 	}
 	return nil

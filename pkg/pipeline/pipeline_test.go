@@ -1097,3 +1097,74 @@ func TestWildcardEvalSequenceUnfoldsSingleObject(t *testing.T) {
 		}
 	}
 }
+
+func TestYAMLIndentlessSeqFlowListsAndStrictConfigValidation(t *testing.T) {
+	// 1. Indentless sequences and unquoted/single-quoted flow lists parse cleanly.
+	specYAML := `
+rules:
+- id: r1
+  when:
+    path: $.code
+    op: in
+    values: [EA, 'CS']
+  outputs:
+  - id: o1
+    format: json
+    template:
+      code: "${$.code}"
+`
+	prog, err := pipeline.Compile([]byte(specYAML), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatalf("indentless YAML + flow list failed Compile: %v", err)
+	}
+	res, err := prog.Evaluate(pipeline.EvalInput{Payload: []byte(`{"code":"EA"}`)})
+	if err != nil || !res.Matched || string(res.Dispatches[0].Body) != `{"code":"EA"}` {
+		t.Fatalf("unexpected indentless YAML eval result: res=%+v err=%v", res, err)
+	}
+
+	// 2. Misplaced/unknown/wrong-typed config fields and case-colliding/reserved headers fail Compile.
+	invalidConfigs := []string{
+		`{"outputs":[{"format":"json","split":"$.a[*]","template":{"ok":true}}]}`,
+		`{"outputs":[{"format":"xml","root":"Order","template":{"ok":true}}]}`,
+		`{"rules":[{"id":"r1","enabled":"false","outputs":[{"format":"json","template":{"ok":true}}]}]}`,
+		`{"outputs":[{"format":"json","pretty":"yes","template":{"ok":true}}]}`,
+		`{"outputs":[{"format":"csv","include_header":"no","columns":[{"name":"a","expr":"1"}]}]}`,
+		`{"outputs":[{"format":"json","headers":{"X-Key":"1","x-key":"2"},"template":{"ok":true}}]}`,
+		`{"outputs":[{"format":"json","headers":{"Content-Type":"text/plain"},"template":{"ok":true}}]}`,
+		`{"outputs":[{"format":"json","headers":{"User-Agent":"spoof"},"template":{"ok":true}}]}`,
+		`{"outputs":[{"format":"json","headers":{"X-MapHook-Foo":"bar"},"template":{"ok":true}}]}`,
+	}
+	for i, raw := range invalidConfigs {
+		if _, err := pipeline.Compile([]byte(raw), pipeline.DefaultLimits()); err == nil {
+			t.Fatalf("invalid config #%d unexpectedly compiled: %s", i, raw)
+		}
+	}
+}
+
+func TestDecimalMaxLenAndUnixMsOverflow(t *testing.T) {
+	// int(1e100) and dec_add(1e100, 0.5) must return ErrNumberTooLarge instead of >64-char KindNumber.
+	for _, rawExpr := range []string{
+		`${int(1e100)}`,
+		`${dec_add(1e100, 0.5)}`,
+	} {
+		specBytes, _ := json.Marshal(map[string]any{
+			"outputs": []map[string]any{{"format": "json", "template": map[string]any{"v": rawExpr}}},
+		})
+		prog, err := pipeline.Compile(specBytes, pipeline.DefaultLimits())
+		if err != nil {
+			t.Fatalf("Compile %s: %v", rawExpr, err)
+		}
+		if _, err := prog.Evaluate(pipeline.EvalInput{Payload: []byte(`{}`)}); !errors.Is(err, decimal.ErrNumberTooLarge) {
+			t.Fatalf("expected ErrNumberTooLarge for %s, got %v", rawExpr, err)
+		}
+	}
+
+	// UNIX -> UNIX_MS must reject seconds that overflow int64 milliseconds.
+	dateProg, err := pipeline.Compile([]byte(`{"outputs":[{"format":"json","template":{"ts":"${date_fmt('99999999999999999', 'UNIX', 'UNIX_MS')}"}}]}`), pipeline.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dateProg.Evaluate(pipeline.EvalInput{Payload: []byte(`{}`)}); err == nil {
+		t.Fatalf("expected UNIX_MS int64 overflow error, got nil")
+	}
+}

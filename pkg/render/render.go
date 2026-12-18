@@ -506,10 +506,16 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 		MaxBytes:       DefaultMaxDispatchBytes,
 	}
 
-	if pv, ok := specObj.Get("pretty"); ok && pv.Kind == ir.KindBool {
+	if pv, ok := specObj.Get("pretty"); ok {
+		if pv.Kind != ir.KindBool {
+			return nil, fmt.Errorf("%w: 'pretty' must be a boolean", ErrInvalidTemplate)
+		}
 		r.Pretty = pv.Bool
 	}
-	if ov, ok := specObj.Get("omit_nulls"); ok && ov.Kind == ir.KindBool {
+	if ov, ok := specObj.Get("omit_nulls"); ok {
+		if ov.Kind != ir.KindBool {
+			return nil, fmt.Errorf("%w: 'omit_nulls' must be a boolean", ErrInvalidTemplate)
+		}
 		r.OmitNulls = ov.Bool
 	}
 	if le, ok := specObj.Get("line_ending"); ok && le.Kind == ir.KindString {
@@ -587,10 +593,16 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 				r.Delimiter = delim
 			}
 		}
-		if ih, ok := specObj.Get("include_header"); ok && ih.Kind == ir.KindBool {
+		if ih, ok := specObj.Get("include_header"); ok {
+			if ih.Kind != ir.KindBool {
+				return nil, fmt.Errorf("%w: 'include_header' must be a boolean", ErrInvalidTemplate)
+			}
 			r.IncludeHeader = ih.Bool
 		}
-		if ef, ok := specObj.Get("escape_formulas"); ok && ef.Kind == ir.KindBool {
+		if ef, ok := specObj.Get("escape_formulas"); ok {
+			if ef.Kind != ir.KindBool {
+				return nil, fmt.Errorf("%w: 'escape_formulas' must be a boolean", ErrInvalidTemplate)
+			}
 			r.EscapeFormulas = ef.Bool
 		}
 		colsVal, ok := specObj.Get("columns")
@@ -643,7 +655,10 @@ func CompileRenderer(specObj ir.Value) (*CompiledRenderer, error) {
 			}
 			r.XMLItemTag = strings.TrimSpace(xi.Str)
 		}
-		if xd, ok := specObj.Get("xml_declaration"); ok && xd.Kind == ir.KindBool {
+		if xd, ok := specObj.Get("xml_declaration"); ok {
+			if xd.Kind != ir.KindBool {
+				return nil, fmt.Errorf("%w: 'xml_declaration' must be a boolean", ErrInvalidTemplate)
+			}
 			r.XMLDeclaration = xd.Bool
 		}
 		tmplVal, ok := specObj.Get("template")
@@ -695,7 +710,23 @@ func compileColumns(v ir.Value, requireWidth bool) ([]CompiledColumn, error) {
 		if item.Kind != ir.KindObject {
 			return nil, fmt.Errorf("%w: column[%d] must be an object", ErrInvalidTemplate, i)
 		}
-		nameVal, _ := item.Get("name")
+		for _, f := range item.Fields {
+			switch f.Key {
+			case "name", "header", "expr", "value", "width", "align", "pad", "truncate":
+			default:
+				return nil, fmt.Errorf("%w: column[%d] unknown key %q", ErrInvalidTemplate, i, f.Key)
+			}
+		}
+		nameVal, hasName := item.Get("name")
+		if !hasName || (nameVal.Kind == ir.KindString && nameVal.Str == "") {
+			if hv, hasH := item.Get("header"); hasH {
+				nameVal = hv
+				hasName = true
+			}
+		}
+		if hasName && nameVal.Kind != ir.KindNull && nameVal.Kind != ir.KindString {
+			return nil, fmt.Errorf("%w: column[%d] 'name' must be a string", ErrInvalidTemplate, i)
+		}
 		name := nameVal.Str
 		if name == "" {
 			name = fmt.Sprintf("col_%d", i+1)
@@ -747,7 +778,10 @@ func compileColumns(v ir.Value, requireWidth bool) ([]CompiledColumn, error) {
 				}
 				col.Pad, _ = utf8.DecodeRuneInString(pv.Str)
 			}
-			if tv, ok := item.Get("truncate"); ok && tv.Kind == ir.KindBool {
+			if tv, ok := item.Get("truncate"); ok {
+				if tv.Kind != ir.KindBool {
+					return nil, fmt.Errorf("%w: column %q 'truncate' must be a boolean", ErrInvalidTemplate, name)
+				}
 				col.Truncate = tv.Bool
 			}
 		}

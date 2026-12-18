@@ -396,6 +396,12 @@ func FormatNormalized(r *big.Rat, maxScale int) (json.Number, error) {
 	if s == "-0" {
 		s = "0"
 	}
+	if len(s) > MaxDecimalLen {
+		return "", fmt.Errorf("%w: formatted length exceeds %d digits", ErrNumberTooLarge, MaxDecimalLen)
+	}
+	if err := ValidateJSONNumber(s); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrNumberTooLarge, err)
+	}
 	return json.Number(s), nil
 }
 
