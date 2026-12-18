@@ -451,8 +451,8 @@ func isJSONNumberLiteral(s string) bool {
 }
 
 func parseYAMLFlowOrJSON(raw string, lineNo int, depth int) (ir.Value, error) {
-	if depth > maxYAMLDepth {
-		return ir.Value{}, fmt.Errorf("%w: YAML flow nesting exceeds %d", ErrInvalidSpec, maxYAMLDepth)
+	if depth > ir.MaxDepth {
+		return ir.Value{}, ir.ErrMaxDepth
 	}
 	if val, err := ir.DecodeJSON(stripJSONCCommentsAndTrailingCommas([]byte(raw))); err == nil {
 		return val, nil
