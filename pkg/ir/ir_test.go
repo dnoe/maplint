@@ -35,7 +35,6 @@ func TestEncodeJSONStringParity(t *testing.T) {
 		"controls:\x00\x08\x0c\n\r\t\x1f\x7f",
 		"<script>&amp;</script>",
 		"unicode:\u2028\u2029😀",
-		"badutf8:\xff\xfe",
 	}
 	for _, s := range samples {
 		got, err := EncodeJSON(String(s), false)
@@ -55,6 +54,13 @@ func TestEncodeJSONStringParity(t *testing.T) {
 		if !utf8.Valid(got) {
 			t.Fatalf("output not valid UTF-8: %s", got)
 		}
+	}
+	badGot, err := EncodeJSON(String("badutf8:\xff\xfe"), false)
+	if err != nil {
+		t.Fatalf("EncodeJSON(badutf8): %v", err)
+	}
+	if string(badGot) != `"badutf8:\ufffd\ufffd"` {
+		t.Fatalf("badutf8 encoding = %s, want %q", badGot, `"badutf8:\ufffd\ufffd"`)
 	}
 }
 

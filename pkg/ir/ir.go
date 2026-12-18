@@ -502,7 +502,7 @@ func writeJSONString(buf jsonSink, s string) {
 			if start < i {
 				_, _ = buf.WriteString(s[start:i])
 			}
-			_, _ = buf.WriteString("\xef\xbf\xbd")
+			_, _ = buf.WriteString(`\ufffd`)
 			i += size
 			start = i
 			continue
