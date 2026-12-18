@@ -17,7 +17,10 @@ import (
 	"github.com/dnoe/maplint/pkg/spec"
 )
 
-const Version = "0.1.1"
+var (
+	Version = "dev"
+	Commit  = "none"
+)
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))

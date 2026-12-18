@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,9 +106,10 @@ outputs:
 		t.Fatalf("expected 8 MCP responses (skipping notification), got %d:\n%s", len(lines), out.String())
 	}
 
-	// Response 0: initialize checks aligned version 0.1.1
-	if !strings.Contains(lines[0], `"version":"0.1.1"`) {
-		t.Fatalf("expected serverInfo version 0.1.1 matching server.json, got %s", lines[0])
+	// Response 0: initialize checks serverInfo version matches Version
+	wantVer := fmt.Sprintf(`"version":%q`, Version)
+	if !strings.Contains(lines[0], wantVer) {
+		t.Fatalf("expected serverInfo %s, got %s", wantVer, lines[0])
 	}
 	// Response 1: ping returns non-omitted "result":{}
 	if !strings.Contains(lines[1], `"result":{}`) {
