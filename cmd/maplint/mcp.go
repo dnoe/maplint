@@ -65,22 +65,26 @@ func serveMCP(r io.Reader, w io.Writer) error {
 			continue
 		}
 		idTrimmed := bytes.TrimSpace(req.ID)
-		if len(idTrimmed) == 0 {
-			continue // absent id = notification
-		}
-		if bytes.Equal(idTrimmed, []byte("null")) {
+		if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+			respID := json.RawMessage("null")
+			if isValidRPCID(idTrimmed) {
+				respID = idTrimmed
+			}
 			_ = enc.Encode(rpcResponse{
 				JSONRPC: "2.0",
-				ID:      json.RawMessage("null"),
-				Error:   &rpcError{Code: -32600, Message: "invalid request: id must not be null"},
+				ID:      respID,
+				Error:   &rpcError{Code: -32600, Message: "invalid request"},
 			})
 			continue
 		}
-		if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+		if len(idTrimmed) == 0 {
+			continue // absent id = notification
+		}
+		if bytes.Equal(idTrimmed, []byte("null")) || !isValidRPCID(idTrimmed) {
 			_ = enc.Encode(rpcResponse{
 				JSONRPC: "2.0",
-				ID:      req.ID,
-				Error:   &rpcError{Code: -32600, Message: "invalid request"},
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: -32600, Message: "invalid request: id must be string or number"},
 			})
 			continue
 		}
@@ -90,6 +94,29 @@ func serveMCP(r io.Reader, w io.Writer) error {
 		}
 	}
 	return scanner.Err()
+}
+
+func isValidRPCID(raw []byte) bool {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return false
+	}
+	if raw[0] == '"' {
+		var s string
+		return json.Unmarshal(raw, &s) == nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if _, ok := tok.(json.Number); !ok {
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	return true
 }
 
 func handleMCPRequest(req rpcRequest) rpcResponse {

@@ -141,6 +141,15 @@ runs:
         def escape_annotation(msg: str) -> str:
             return msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
+        def escape_property(val: str) -> str:
+            return (
+                val.replace("%", "%25")
+                .replace("\r", "%0D")
+                .replace("\n", "%0A")
+                .replace(":", "%3A")
+                .replace(",", "%2C")
+            )
+
         def escape_md(cell: str) -> str:
             return cell.replace("|", "\\|").replace("\r", "").replace("\n", " ").strip()
 
@@ -162,6 +171,8 @@ runs:
                     dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                     for fname in sorted(files):
                         if fname.startswith("."):
+                            continue
+                        if not fname.lower().endswith((".yaml", ".yml", ".json", ".jsonc")):
                             continue
                         p = os.path.join(root, fname)
                         if p not in seen:
@@ -223,7 +234,7 @@ runs:
                 err_text = stderr or stdout or f"exit code {proc.returncode}"
                 err_lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
                 for ln in err_lines[:10]:
-                    print(f"::error file={path}::{escape_annotation(ln)}")
+                    print(f"::error file={escape_property(path)}::{escape_annotation(ln)}")
                 summary_detail = "; ".join(err_lines[:3])
                 if len(summary_detail) > 200:
                     summary_detail = summary_detail[:197] + "..."

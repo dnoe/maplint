@@ -3,7 +3,7 @@
   "name": "io.github.dnoe/maplint",
   "title": "MapLint (Webhook Schema Mapper)",
   "description": "Zero-float output-shaped webhook mapper, crosswalk validator, renderer & MCP server.",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "websiteUrl": "https://maphook.dev",
   "repository": {
     "url": "https://github.com/dnoe/maplint",
@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/dnoe/maplint:0.1.4",
+      "identifier": "ghcr.io/dnoe/maplint:0.1.5",
       "runtimeHint": "docker",
       "transport": {
         "type": "stdio"

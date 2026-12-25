@@ -352,12 +352,11 @@ func parseYAMLMap(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Valu
 				return ir.Value{}, pos, err
 			}
 		}
-		if existing, dup := index[key]; dup {
-			fields[existing] = ir.Field{Key: key, Val: val}
-		} else {
-			index[key] = len(fields)
-			fields = append(fields, ir.Field{Key: key, Val: val})
+		if _, dup := index[key]; dup {
+			return ir.Value{}, pos, fmt.Errorf("%w: duplicate key %q in YAML map at line %d", ErrInvalidSpec, key, lineNo)
 		}
+		index[key] = len(fields)
+		fields = append(fields, ir.Field{Key: key, Val: val})
 	}
 	return ir.Object(fields), pos, nil
 }
@@ -456,6 +455,13 @@ func parseYAMLFlowOrJSON(raw string, lineNo int, depth int) (ir.Value, error) {
 	}
 	if val, err := ir.DecodeJSON(stripJSONCCommentsAndTrailingCommas([]byte(raw))); err == nil {
 		return val, nil
+	} else if errors.Is(err, ir.ErrInvalidJSON) && strings.Contains(err.Error(), "duplicate object key") {
+		if idx := strings.Index(err.Error(), `"`); idx >= 0 {
+			if k, uerr := strconv.Unquote(err.Error()[idx:]); uerr == nil {
+				return ir.Value{}, fmt.Errorf("%w: duplicate key %q in YAML flow map at line %d", ErrInvalidSpec, k, lineNo)
+			}
+		}
+		return ir.Value{}, fmt.Errorf("%w: %v at line %d", ErrInvalidSpec, err, lineNo)
 	}
 	s := strings.TrimSpace(raw)
 	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
@@ -515,12 +521,11 @@ func parseYAMLFlowOrJSON(raw string, lineNo int, depth int) (ir.Value, error) {
 			if err != nil {
 				return ir.Value{}, err
 			}
-			if idx, dup := seen[k]; dup {
-				fields[idx] = ir.Field{Key: k, Val: val}
-			} else {
-				seen[k] = len(fields)
-				fields = append(fields, ir.Field{Key: k, Val: val})
+			if _, dup := seen[k]; dup {
+				return ir.Value{}, fmt.Errorf("%w: duplicate key %q in YAML flow map at line %d", ErrInvalidSpec, k, lineNo)
 			}
+			seen[k] = len(fields)
+			fields = append(fields, ir.Field{Key: k, Val: val})
 		}
 		return ir.Object(fields), nil
 	}

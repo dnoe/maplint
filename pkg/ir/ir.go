@@ -89,7 +89,7 @@ func MustInt64(n int64) Value {
 
 func (v Value) IsNull() bool { return v.Kind == KindNull }
 
-// Get looks up a field by exact key on KindObject (last key wins if duplicated in raw JSON, matching standard behavior).
+// Get looks up a field by exact key on KindObject (DecodeJSON rejects duplicate object keys).
 func (v Value) Get(key string) (Value, bool) {
 	if v.Kind != KindObject {
 		return Value{}, false
@@ -296,12 +296,11 @@ func decodeFromToken(dec *json.Decoder, tok json.Token, depth int) (Value, error
 				if err != nil {
 					return Value{}, err
 				}
-				if existingIdx, dup := index[key]; dup {
-					fields[existingIdx] = Field{Key: key, Val: val}
-				} else {
-					index[key] = len(fields)
-					fields = append(fields, Field{Key: key, Val: val})
+				if _, dup := index[key]; dup {
+					return Value{}, fmt.Errorf("%w: duplicate object key %q", ErrInvalidJSON, key)
 				}
+				index[key] = len(fields)
+				fields = append(fields, Field{Key: key, Val: val})
 			}
 			endTok, err := dec.Token()
 			if err != nil || endTok != json.Delim('}') {

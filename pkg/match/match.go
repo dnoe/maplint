@@ -277,7 +277,7 @@ func (e *CompiledExpr) evalScalar(actual ir.Value, exists bool) bool {
 		return exists && actual.Kind != ir.KindNull
 	}
 	if !exists {
-		return e.op == "neq" || e.op == "nin"
+		return false
 	}
 	switch e.op {
 	case "eq":

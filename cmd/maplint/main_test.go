@@ -235,3 +235,43 @@ outputs:
 		t.Fatalf("MCP headers failed (%d): out=%s err=%s", code, out.String(), errBuf.String())
 	}
 }
+
+func TestMCPInvalidRPCIDTypes(t *testing.T) {
+	mcpIn := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":true,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":false,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":[1],"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+		`{"jsonrpc":"1.0","id":true,"method":"ping"}`,
+		`{"jsonrpc":"1.0","id":"req-1","method":"ping"}`,
+		`{"jsonrpc":"2.0","id":"str-id","method":"ping"}`,
+		`{"jsonrpc":"2.0","id":42,"method":"ping"}`,
+	}, "\n") + "\n"
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"mcp"}, strings.NewReader(mcpIn), &out, &errBuf); code != 0 {
+		t.Fatalf("mcp failed (%d): %s", code, errBuf.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 9 {
+		t.Fatalf("expected 9 responses, got %d:\n%s", len(lines), out.String())
+	}
+	for i := 0; i < 5; i++ {
+		if !strings.Contains(lines[i], `"id":null`) || !strings.Contains(lines[i], `-32600`) || !strings.Contains(lines[i], "id must be string or number") {
+			t.Fatalf("response %d: expected -32600 with id:null for invalid id type, got %s", i, lines[i])
+		}
+	}
+	if !strings.Contains(lines[5], `"id":null`) || !strings.Contains(lines[5], `-32600`) {
+		t.Fatalf("response 5: expected -32600 with id:null for invalid jsonrpc+bool id, got %s", lines[5])
+	}
+	if !strings.Contains(lines[6], `"id":"req-1"`) || !strings.Contains(lines[6], `-32600`) {
+		t.Fatalf("response 6: expected -32600 preserving valid string id, got %s", lines[6])
+	}
+	if !strings.Contains(lines[7], `"id":"str-id"`) || !strings.Contains(lines[7], `"result":{}`) {
+		t.Fatalf("response 7: expected ping ok for string id, got %s", lines[7])
+	}
+	if !strings.Contains(lines[8], `"id":42`) || !strings.Contains(lines[8], `"result":{}`) {
+		t.Fatalf("response 8: expected ping ok for number id, got %s", lines[8])
+	}
+}

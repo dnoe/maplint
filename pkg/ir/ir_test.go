@@ -3,6 +3,8 @@ package ir
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"unicode/utf8"
 )
@@ -24,6 +26,32 @@ func TestDecodeJSONBOMAndOrderIndependentEqual(t *testing.T) {
 	v3, _ := DecodeJSON([]byte(`{"a":1,"nested":{"x":1.5,"y":"bye"},"b":2}`))
 	if Equal(v1, v3) {
 		t.Fatalf("expected ir.Equal to return false when nested value differs")
+	}
+}
+
+func TestDecodeJSONRejectsDuplicateKeys(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		key  string
+	}{
+		{"top_level", `{"a":1,"a":2}`, "a"},
+		{"nested", `{"outer":{"x":1,"y":2,"x":3}}`, "x"},
+		{"in_array", `[{"k":"v","k":"w"}]`, "k"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DecodeJSON([]byte(tc.raw))
+			if err == nil {
+				t.Fatalf("expected duplicate key error for %s", tc.raw)
+			}
+			if !errors.Is(err, ErrInvalidJSON) {
+				t.Fatalf("expected ErrInvalidJSON, got %v", err)
+			}
+			if !strings.Contains(err.Error(), "duplicate object key") || !strings.Contains(err.Error(), tc.key) {
+				t.Fatalf("unexpected error message: %v", err)
+			}
+		})
 	}
 }
 
