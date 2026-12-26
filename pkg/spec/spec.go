@@ -35,7 +35,10 @@ func NormalizeToJSON(raw []byte) ([]byte, error) {
 	}
 
 	// Try JSONC (strip comments & trailing commas) if first non-comment char is '{' or '['.
-	stripped := stripJSONCCommentsAndTrailingCommas(trimmed)
+	stripped, err := stripJSONCCommentsAndTrailingCommas(trimmed)
+	if err != nil {
+		return nil, err
+	}
 	strippedTrimmed := bytes.TrimSpace(stripped)
 	if len(strippedTrimmed) > 0 && (strippedTrimmed[0] == '{' || strippedTrimmed[0] == '[') {
 		val, err := ir.DecodeJSON(strippedTrimmed)
@@ -53,7 +56,7 @@ func NormalizeToJSON(raw []byte) ([]byte, error) {
 	return ir.EncodeJSON(val, false)
 }
 
-func stripJSONCCommentsAndTrailingCommas(src []byte) []byte {
+func stripJSONCCommentsAndTrailingCommas(src []byte) ([]byte, error) {
 	var out bytes.Buffer
 	inStr := false
 	esc := false
@@ -97,10 +100,18 @@ func stripJSONCCommentsAndTrailingCommas(src []byte) []byte {
 			}
 			if src[i+1] == '*' {
 				i += 2
-				for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+				closed := false
+				for i+1 < len(src) {
+					if src[i] == '*' && src[i+1] == '/' {
+						i++
+						closed = true
+						break
+					}
 					i++
 				}
-				i++
+				if !closed {
+					return nil, fmt.Errorf("%w: unterminated block comment", ErrInvalidSpec)
+				}
 				continue
 			}
 		}
@@ -141,7 +152,7 @@ func stripJSONCCommentsAndTrailingCommas(src []byte) []byte {
 		}
 		clean.WriteByte(c)
 	}
-	return clean.Bytes()
+	return clean.Bytes(), nil
 }
 
 type yamlLine struct {
@@ -188,6 +199,15 @@ func parseYAMLSubset(src string) (ir.Value, error) {
 	return val, nil
 }
 
+func canOpenYAMLQuote(line string, idx int) bool {
+	if idx == 0 {
+		return true
+	}
+	prev := line[idx-1]
+	return prev == ' ' || prev == '\t' || prev == ':' || prev == '-' || prev == '[' || prev == ',' ||
+		prev == '{' || prev == '(' || prev == '=' || prev == '!'
+}
+
 func stripYAMLInlineComment(line string) string {
 	inSingle := false
 	inDouble := false
@@ -206,15 +226,19 @@ func stripYAMLInlineComment(line string) string {
 		}
 		if inSingle {
 			if c == '\'' {
+				if i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					continue
+				}
 				inSingle = false
 			}
 			continue
 		}
-		if c == '"' {
+		if c == '"' && canOpenYAMLQuote(line, i) {
 			inDouble = true
 			continue
 		}
-		if c == '\'' {
+		if c == '\'' && canOpenYAMLQuote(line, i) {
 			inSingle = true
 			continue
 		}
@@ -453,7 +477,11 @@ func parseYAMLFlowOrJSON(raw string, lineNo int, depth int) (ir.Value, error) {
 	if depth > ir.MaxDepth {
 		return ir.Value{}, ir.ErrMaxDepth
 	}
-	if val, err := ir.DecodeJSON(stripJSONCCommentsAndTrailingCommas([]byte(raw))); err == nil {
+	stripped, sErr := stripJSONCCommentsAndTrailingCommas([]byte(raw))
+	if sErr != nil {
+		return ir.Value{}, sErr
+	}
+	if val, err := ir.DecodeJSON(stripped); err == nil {
 		return val, nil
 	} else if errors.Is(err, ir.ErrInvalidJSON) && strings.Contains(err.Error(), "duplicate object key") {
 		if idx := strings.Index(err.Error(), `"`); idx >= 0 {
