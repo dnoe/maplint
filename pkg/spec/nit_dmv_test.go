@@ -31,4 +31,21 @@ func TestUnterminatedBlockCommentAndYAMLQuoteComment(t *testing.T) {
 	if s := stripYAMLInlineComment(`note: 'it''s # not a comment' # real comment`); !strings.HasSuffix(s, `'it''s # not a comment'`) {
 		t.Fatalf("unexpected stripYAMLInlineComment result: %q", s)
 	}
+
+	// Valid YAML values containing "/*" must NOT fail as unterminated JSONC block comments.
+	for _, y := range []struct {
+		in   string
+		want string
+	}{
+		{"path: /var/log/*\n", `{"path":"/var/log/*"}`},
+		{"accept: application/* # glob header\n", `{"accept":"application/*"}`},
+	} {
+		gotY, err := NormalizeToJSON([]byte(y.in))
+		if err != nil {
+			t.Fatalf("NormalizeToJSON(%q) unexpected error: %v", y.in, err)
+		}
+		if string(gotY) != y.want {
+			t.Fatalf("NormalizeToJSON(%q) = %s, want %s", y.in, string(gotY), y.want)
+		}
+	}
 }

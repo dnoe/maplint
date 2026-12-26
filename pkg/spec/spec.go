@@ -34,18 +34,20 @@ func NormalizeToJSON(raw []byte) ([]byte, error) {
 		}
 	}
 
-	// Try JSONC (strip comments & trailing commas) if first non-comment char is '{' or '['.
-	stripped, err := stripJSONCCommentsAndTrailingCommas(trimmed)
-	if err != nil {
-		return nil, err
-	}
-	strippedTrimmed := bytes.TrimSpace(stripped)
-	if len(strippedTrimmed) > 0 && (strippedTrimmed[0] == '{' || strippedTrimmed[0] == '[') {
-		val, err := ir.DecodeJSON(strippedTrimmed)
+	// Try JSONC (strip comments & trailing commas) only when input starts with '{' or '[' after comments.
+	if looksLikeJSONC(trimmed) {
+		stripped, err := stripJSONCCommentsAndTrailingCommas(trimmed)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
+			return nil, err
 		}
-		return ir.EncodeJSON(val, false)
+		strippedTrimmed := bytes.TrimSpace(stripped)
+		if len(strippedTrimmed) > 0 && (strippedTrimmed[0] == '{' || strippedTrimmed[0] == '[') {
+			val, err := ir.DecodeJSON(strippedTrimmed)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
+			}
+			return ir.EncodeJSON(val, false)
+		}
 	}
 
 	// Otherwise parse zero-float YAML subset into ir.Value and serialize to canonical JSON.
@@ -54,6 +56,51 @@ func NormalizeToJSON(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	return ir.EncodeJSON(val, false)
+}
+
+func looksLikeJSONC(src []byte) bool {
+	i := 0
+	for i < len(src) {
+		c := src[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
+		}
+		if c == '#' {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(src) {
+			if src[i+1] == '/' {
+				i += 2
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if src[i+1] == '*' {
+				i += 2
+				closed := false
+				for i+1 < len(src) {
+					if src[i] == '*' && src[i+1] == '/' {
+						i += 2
+						closed = true
+						break
+					}
+					i++
+				}
+				if !closed {
+					// Pass to stripJSONCCommentsAndTrailingCommas so leading unterminated /* triggers ErrInvalidSpec.
+					return true
+				}
+				continue
+			}
+		}
+		return c == '{' || c == '['
+	}
+	return false
 }
 
 func stripJSONCCommentsAndTrailingCommas(src []byte) ([]byte, error) {
