@@ -140,8 +140,8 @@ func TestLookupNullKeyDoesNotMatchEmptyStringEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileString strict: %v", err)
 	}
-	if val, err := csStrict.Eval(ctx); err == nil || !strings.Contains(err.Error(), "null") {
-		t.Fatalf("lookup(null) expected null error, got val=%v err=%v", val, err)
+	if val, err := csStrict.Eval(ctx); !errors.Is(err, dict.ErrUnmappedKey) || !strings.Contains(err.Error(), "<null>") {
+		t.Fatalf("lookup(null) expected dict.ErrUnmappedKey with <null>, got val=%v err=%v", val, err)
 	}
 
 	// lookup_or("uom", null, "FALLBACK") must return FALLBACK instead of EMPTY_SENTINEL.

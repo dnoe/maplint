@@ -1275,7 +1275,7 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 			}
 		}
 		if vals[1].Kind == ir.KindNull {
-			return ir.Value{}, fmt.Errorf("%w: lookup key is null", ErrEval)
+			return ir.Value{}, &dict.UnmappedKeyError{Table: tbl, Key: "<null>", Field: field}
 		}
 		key, err := vals[1].ScalarString()
 		if err != nil {
