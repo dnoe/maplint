@@ -848,6 +848,17 @@ func (lb *limitedBuffer) WriteString(s string) (int, error) {
 	return lb.buf.WriteString(s)
 }
 
+func (lb *limitedBuffer) remaining() int {
+	if lb.max < 0 {
+		return DefaultMaxDispatchBytes
+	}
+	rem := lb.max - lb.buf.Len()
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
 func (lb *limitedBuffer) Bytes() []byte {
 	return lb.buf.Bytes()
 }
@@ -979,7 +990,11 @@ func (r *CompiledRenderer) renderNDJSON(ctx expr.EvalContext) ([]byte, string, e
 			if !include {
 				continue
 			}
-			line, err := ir.EncodeJSONBounded(v, false, DefaultMaxDispatchBytes)
+			rem := lb.remaining()
+			if rem <= 0 {
+				return nil, "", fmt.Errorf("%w: rendered payload exceeds byte cap", ErrOutputTooLarge)
+			}
+			line, err := ir.EncodeJSONBounded(v, false, rem)
 			if err != nil {
 				return nil, "", err
 			}
@@ -1002,7 +1017,11 @@ func (r *CompiledRenderer) renderNDJSON(ctx expr.EvalContext) ([]byte, string, e
 			if err := ctx.Budget.Step(); err != nil {
 				return nil, "", err
 			}
-			line, err := ir.EncodeJSONBounded(el, false, DefaultMaxDispatchBytes)
+			rem := lb.remaining()
+			if rem <= 0 {
+				return nil, "", fmt.Errorf("%w: rendered payload exceeds byte cap", ErrOutputTooLarge)
+			}
+			line, err := ir.EncodeJSONBounded(el, false, rem)
 			if err != nil {
 				return nil, "", err
 			}
@@ -1015,7 +1034,11 @@ func (r *CompiledRenderer) renderNDJSON(ctx expr.EvalContext) ([]byte, string, e
 		}
 		return lb.Bytes(), r.ContentType, nil
 	}
-	line, err := ir.EncodeJSONBounded(val, false, DefaultMaxDispatchBytes)
+	rem := lb.remaining()
+	if rem <= 0 {
+		return nil, "", fmt.Errorf("%w: rendered payload exceeds byte cap", ErrOutputTooLarge)
+	}
+	line, err := ir.EncodeJSONBounded(val, false, rem)
 	if err != nil {
 		return nil, "", err
 	}

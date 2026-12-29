@@ -64,3 +64,38 @@ func TestRejectDuplicateKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestYAMLFlowSingleQuotedCommentMarkers(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "single_quoted_slash_star",
+			raw:  "rules:\n  - {id: 'a', note: '/* literal'}\n",
+			want: `{"rules":[{"id":"a","note":"/* literal"}]}`,
+		},
+		{
+			name: "single_quoted_hash",
+			raw:  "items:\n  - {id: 'a', color: '#fff'}\n",
+			want: `{"items":[{"id":"a","color":"#fff"}]}`,
+		},
+		{
+			name: "single_quoted_escaped_apostrophe_and_comment",
+			raw:  "x: {msg: 'it''s /* literal # hash'}\n",
+			want: `{"x":{"msg":"it's /* literal # hash"}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeToJSON([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("NormalizeToJSON(%q) failed: %v", tc.raw, err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("NormalizeToJSON(%q) = %s, want %s", tc.raw, string(got), tc.want)
+			}
+		})
+	}
+}

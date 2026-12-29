@@ -1267,10 +1267,6 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, fmt.Errorf("%w: lookup table: %v", ErrEval, err)
 		}
-		key, err := vals[1].ScalarString()
-		if err != nil {
-			return ir.Value{}, fmt.Errorf("%w: lookup key: %v", ErrEval, err)
-		}
 		field := ""
 		if len(vals) == 3 {
 			field, err = vals[2].ScalarString()
@@ -1278,15 +1274,18 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 				return ir.Value{}, fmt.Errorf("%w: lookup field: %v", ErrEval, err)
 			}
 		}
+		if vals[1].Kind == ir.KindNull {
+			return ir.Value{}, fmt.Errorf("%w: lookup key is null", ErrEval)
+		}
+		key, err := vals[1].ScalarString()
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: lookup key: %v", ErrEval, err)
+		}
 		return ctx.Dicts.LookupStrict(tbl, key, field)
 	case "lookup_or":
 		tbl, err := vals[0].ScalarString()
 		if err != nil {
 			return ir.Value{}, fmt.Errorf("%w: lookup_or table: %v", ErrEval, err)
-		}
-		key, err := vals[1].ScalarString()
-		if err != nil {
-			return ir.Value{}, fmt.Errorf("%w: lookup_or key: %v", ErrEval, err)
 		}
 		fallback := vals[2]
 		field := ""
@@ -1295,6 +1294,13 @@ func (c callNode) eval(ctx EvalContext) (ir.Value, error) {
 			if err != nil {
 				return ir.Value{}, fmt.Errorf("%w: lookup_or field: %v", ErrEval, err)
 			}
+		}
+		if vals[1].Kind == ir.KindNull {
+			return fallback, nil
+		}
+		key, err := vals[1].ScalarString()
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: lookup_or key: %v", ErrEval, err)
 		}
 		return ctx.Dicts.LookupOr(tbl, key, fallback, field), nil
 	case "lookup_pass":

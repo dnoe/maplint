@@ -520,23 +520,49 @@ func isJSONNumberLiteral(s string) bool {
 	return decimal.ValidateJSONNumber(s) == nil
 }
 
+func hasSingleQuoteOutsideDoubleQuotes(s string) bool {
+	inDouble := false
+	esc := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inDouble {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if c == '"' {
+			inDouble = true
+		} else if c == '\'' {
+			return true
+		}
+	}
+	return false
+}
+
 func parseYAMLFlowOrJSON(raw string, lineNo int, depth int) (ir.Value, error) {
 	if depth > ir.MaxDepth {
 		return ir.Value{}, ir.ErrMaxDepth
 	}
-	stripped, sErr := stripJSONCCommentsAndTrailingCommas([]byte(raw))
-	if sErr != nil {
-		return ir.Value{}, sErr
-	}
-	if val, err := ir.DecodeJSON(stripped); err == nil {
-		return val, nil
-	} else if errors.Is(err, ir.ErrInvalidJSON) && strings.Contains(err.Error(), "duplicate object key") {
-		if idx := strings.Index(err.Error(), `"`); idx >= 0 {
-			if k, uerr := strconv.Unquote(err.Error()[idx:]); uerr == nil {
-				return ir.Value{}, fmt.Errorf("%w: duplicate key %q in YAML flow map at line %d", ErrInvalidSpec, k, lineNo)
-			}
+	if !hasSingleQuoteOutsideDoubleQuotes(raw) {
+		stripped, sErr := stripJSONCCommentsAndTrailingCommas([]byte(raw))
+		if sErr != nil {
+			return ir.Value{}, sErr
 		}
-		return ir.Value{}, fmt.Errorf("%w: %v at line %d", ErrInvalidSpec, err, lineNo)
+		if val, err := ir.DecodeJSON(stripped); err == nil {
+			return val, nil
+		} else if errors.Is(err, ir.ErrInvalidJSON) && strings.Contains(err.Error(), "duplicate object key") {
+			if idx := strings.Index(err.Error(), `"`); idx >= 0 {
+				if k, uerr := strconv.Unquote(err.Error()[idx:]); uerr == nil {
+					return ir.Value{}, fmt.Errorf("%w: duplicate key %q in YAML flow map at line %d", ErrInvalidSpec, k, lineNo)
+				}
+			}
+			return ir.Value{}, fmt.Errorf("%w: %v at line %d", ErrInvalidSpec, err, lineNo)
+		}
 	}
 	s := strings.TrimSpace(raw)
 	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {

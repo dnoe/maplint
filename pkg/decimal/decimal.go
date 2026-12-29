@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -421,11 +420,7 @@ func ToMinorUnits(r *big.Rat, scale int, mode string) (int64, error) {
 	if !rounded.IsInt64() {
 		return 0, ErrIntegerOverflow
 	}
-	val := rounded.Int64()
-	if val == math.MinInt64 && rounded.Cmp(big.NewInt(math.MinInt64)) < 0 {
-		return 0, ErrIntegerOverflow
-	}
-	return val, nil
+	return rounded.Int64(), nil
 }
 
 // FromMinorUnits converts an exact int64 minor-unit amount (such as cents when scale=2) into a fixed decimal string.

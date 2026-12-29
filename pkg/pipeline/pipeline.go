@@ -483,15 +483,16 @@ func validateHeaderName(k string) error {
 	}
 	// Block hop-by-hop, proxy, auth, reserved transport, and signature header overrides.
 	low := strings.ToLower(k)
-	if strings.HasPrefix(low, "x-maphook-") {
+	if strings.HasPrefix(low, "x-maphook-") || (strings.HasPrefix(low, "x-") && strings.HasSuffix(low, "hook-signature")) {
 		return fmt.Errorf("%w: restricted header %q", ErrInvalidProgram, k)
 	}
 	switch low {
 	case "host", "content-length", "content-type", "user-agent", "transfer-encoding", "connection", "upgrade",
 		"te", "trailer", "keep-alive", "proxy-connection", "proxy-authenticate",
 		"proxy-authorization", "authorization", "cookie",
+		"expect", "content-encoding", "accept-encoding",
 		"x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded",
-		"x-hook-signature", "x-hook-hop-count",
+		"x-hook-signature", "x-hook-hop-count", "x-webhook-idempotency-key",
 		"x-maphook-signature", "x-sievehook-signature", "x-spoolhook-signature":
 		return fmt.Errorf("%w: restricted header %q", ErrInvalidProgram, k)
 	}
